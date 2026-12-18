@@ -14,10 +14,13 @@ blurry, closed eyes, duplicates, everything else), which the dialog's Stars &
 Colors panel edits; ``_rating`` reads it and falls back to the default pair, so
 an untouched shoot writes exactly what it always did.
 
-The sidecar path is ``<filename>.xmp``, which is what Lightroom Classic and
-Capture One expect for RAW files. For JPEG/TIFF, an external sidecar is only
-read when the application is configured to use one, so ``mode="sidecar_all"``
-is offered explicitly.
+The sidecar path for a RAW file is ``<stem>.xmp`` (``IMG_0001.xmp`` beside
+``IMG_0001.CR3``), which is the name Lightroom Classic reads. Other formats
+keep ``<filename>.xmp``; for JPEG/TIFF an external sidecar is only read when
+the application is configured to use one, so ``mode="sidecar_all"`` is
+offered explicitly. Two RAW files sharing a stem (``IMG.CR3`` + ``IMG.NEF``)
+map to the one Lightroom sidecar: the first decision wins, a differing second
+decision is reported as an error instead of silently clobbering it.
 """
 
 from __future__ import annotations
@@ -87,6 +90,13 @@ def _rating(row: dict, scheme: dict | None = None) -> tuple[int, str]:
     return int(entry["stars"]), entry["color"]
 
 
+def sidecar_path(path: Path) -> Path:
+    """Where a frame's sidecar lives. RAW uses Lightroom's stem convention."""
+    if path.suffix.lower() in RAW_EXTENSIONS:
+        return path.with_suffix(".xmp")
+    return path.with_suffix(path.suffix + ".xmp")
+
+
 def write_sidecars(store: Store, library_id: int, only_raw: bool = True,
                    include_rejects: bool = True, overwrite: bool = True,
                    scheme: dict | None = None) -> ExportResult:
@@ -97,6 +107,7 @@ def write_sidecars(store: Store, library_id: int, only_raw: bool = True,
     the cull's opinion just because they exported twice.
     """
     result = ExportResult()
+    claimed: dict[Path, tuple[int, str, str]] = {}
     for row in store.photos(library_id, "all", sort="name"):
         path = Path(row["path"])
         if row.get("error") and row.get("quality") is None:
@@ -110,7 +121,17 @@ def write_sidecars(store: Store, library_id: int, only_raw: bool = True,
             result.skipped += 1
             continue
         rating, label = _rating(row, scheme)
-        sidecar = path.with_suffix(path.suffix + ".xmp")
+        sidecar = sidecar_path(path)
+        prior = claimed.get(sidecar)
+        if prior is not None:
+            # Same-stem RAW pair sharing one Lightroom sidecar (brief #2).
+            result.skipped += 1
+            if prior[:2] != (rating, label):
+                result.errors.append(
+                    f"{sidecar.name}: {path.name} and {prior[2]} share this "
+                    f"sidecar but have different ratings; kept {prior[2]}'s")
+            continue
+        claimed[sidecar] = (rating, label, path.name)
         if not overwrite and sidecar.exists():
             result.skipped += 1
             continue

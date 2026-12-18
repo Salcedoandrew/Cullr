@@ -141,6 +141,46 @@ def test_a_chosen_star_still_wins_over_the_scheme(library):
     assert 'xmp:Label="Blue"' in text
 
 
+def _raw_library(tmp_path: Path, names: list[str]):
+    """Catalog rows for RAW files without decoding them (export never does)."""
+    folder = tmp_path / "raws"
+    folder.mkdir()
+    store = Store(tmp_path / "catalog.db")
+    library_id = store.create_or_get_library(str(folder))["id"]
+    ids = {}
+    for name in names:
+        path = folder / name
+        path.write_bytes(b"raw-bytes")
+        ids[name] = store.upsert_photo(library_id, path, name, 9, 1.0)
+    return store, library_id, folder, ids
+
+
+def test_raw_sidecar_uses_the_lightroom_stem_name(tmp_path):
+    """Brief #2: Lightroom reads IMG.xmp beside IMG.CR3, not IMG.CR3.xmp."""
+    store, library_id, folder, _ids = _raw_library(tmp_path, ["IMG_0001.CR3"])
+    result = write_sidecars(store, library_id, only_raw=True)
+    assert result.written == 1
+    assert (folder / "IMG_0001.xmp").exists()
+    assert not (folder / "IMG_0001.CR3.xmp").exists()
+    assert 'xmp:Rating="1"' in (folder / "IMG_0001.xmp").read_text()
+
+
+def test_same_stem_raw_files_do_not_clobber_one_sidecar(tmp_path):
+    """IMG.CR3 + IMG.NEF share IMG.xmp in Lightroom's convention. Differing
+    decisions must be reported, not silently overwritten by the second."""
+    store, library_id, folder, ids = _raw_library(
+        tmp_path, ["IMG_0001.CR3", "IMG_0001.NEF"])
+    store.update_decisions([
+        (0.9, "keep", None, None, 0, None, ids["IMG_0001.CR3"]),
+        (0.1, "reject", "blurry", None, 0, None, ids["IMG_0001.NEF"]),
+    ])
+    result = write_sidecars(store, library_id, only_raw=True)
+    assert result.written == 1
+    assert result.skipped == 1
+    assert result.errors and "IMG_0001.xmp" in result.errors[0]
+    assert 'xmp:Rating="1"' in (folder / "IMG_0001.xmp").read_text()
+
+
 def test_the_untouched_scheme_is_the_old_hardcoded_pair():
     """The default is not a new default: it is exactly what shipped before."""
     scheme = CullingSettings().rating_scheme

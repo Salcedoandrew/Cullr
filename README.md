@@ -208,7 +208,8 @@ port that closes with the window.
   and **New Folder** — a name prompt, like Finder's, naming the folder it will
   live in; styled with the system's materials rather than the app's palette.
 * **Lightroom Classic** — writes XMP sidecars with `xmp:Rating`/`xmp:Label` next
-  to every frame, so Lightroom Classic picks the ratings and labels up on import,
+  to every frame (`IMG_0001.xmp` beside `IMG_0001.CR3`, Lightroom's naming), so
+  Lightroom Classic picks the ratings and labels up on import,
   or on Metadata → Read Metadata from Files for photos already imported. It
   does not write Lightroom's catalog file itself. XMP sidecars and a CSV report
   remain available from the headless CLI.
