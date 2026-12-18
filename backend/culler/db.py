@@ -98,7 +98,8 @@ CREATE TABLE IF NOT EXISTS faces (
     person_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_faces_photo ON faces(photo_id);
-CREATE INDEX IF NOT EXISTS idx_faces_person ON faces(person_id);
+-- idx_faces_person is created in _migrate, after person_id is guaranteed to
+-- exist: an older catalog's faces table has no such column yet (brief #4).
 
 CREATE TABLE IF NOT EXISTS persons (
     id INTEGER PRIMARY KEY,
@@ -195,6 +196,9 @@ class Store:
                              ("error_sample", "TEXT")):
             if column not in jobs:
                 conn.execute(f"ALTER TABLE jobs ADD COLUMN {column} {kind}")
+        # Only now is faces.person_id guaranteed present on every catalog.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_faces_person ON faces(person_id)")
 
     @contextmanager
     def connect(self):

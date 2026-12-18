@@ -37,6 +37,36 @@ def test_old_catalog_gains_the_export_columns(tmp_path: Path):
     assert library["export_dest"] == "/photos/delivery"
 
 
+def test_old_faces_table_gains_person_id_before_its_index(tmp_path: Path):
+    """Brief #4: schema init created idx_faces_person before _migrate added
+    faces.person_id, so an older catalog crashed at startup."""
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE faces (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            photo_id INTEGER NOT NULL,
+            x INTEGER, y INTEGER, w INTEGER, h INTEGER,
+            eyes_open REAL, smile REAL, yaw REAL, pitch REAL,
+            sharpness REAL, area_ratio REAL
+        );
+        INSERT INTO faces (photo_id, x) VALUES (1, 10);
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = Store(path)  # must not raise "no such column: person_id"
+    with store.connect() as conn:
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(faces)")}
+        indexes = {row["name"] for row in conn.execute("PRAGMA index_list(faces)")}
+        kept = conn.execute("SELECT x FROM faces").fetchone()["x"]
+    assert "person_id" in columns
+    assert "idx_faces_person" in indexes
+    assert kept == 10
+
+
 def test_export_memory_is_per_library(tmp_path: Path):
     store = Store(tmp_path / "catalog.db")
     first = store.create_or_get_library(str(tmp_path / "a"))["id"]
