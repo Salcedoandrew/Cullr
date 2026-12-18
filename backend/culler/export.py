@@ -225,6 +225,34 @@ def write_sidecars(store: Store, library_id: int, only_raw: bool = True,
     return result
 
 
+def _copy_exclusive(src: Path, target: Path, photo_id: int) -> Path:
+    """Copy to the first free name, reserving it exclusively (brief #5).
+
+    Names tried: ``IMG.jpg``, ``IMG_<id>.jpg``, ``IMG_<id>_2.jpg``, … The
+    reservation is the create itself (O_EXCL), so a pre-existing fallback —
+    or a file appearing mid-export — is never overwritten. A failed copy
+    removes its own partial file and nothing else.
+    """
+    candidates = [target / src.name,
+                  target / f"{src.stem}_{photo_id}{src.suffix}"]
+    candidates += [target / f"{src.stem}_{photo_id}_{n}{src.suffix}"
+                   for n in range(2, 1000)]
+    for out in candidates:
+        try:
+            handle = os.open(out, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+        except FileExistsError:
+            continue
+        try:
+            with os.fdopen(handle, "wb") as dst, src.open("rb") as source:
+                shutil.copyfileobj(source, dst)
+            shutil.copystat(src, out)
+        except BaseException:
+            out.unlink(missing_ok=True)
+            raise
+        return out
+    raise OSError(f"no free destination name for {src.name} in {target}")
+
+
 def copy_keepers(store: Store, library_id: int, dest: str) -> ExportResult:
     target = Path(dest).expanduser()
     target.mkdir(parents=True, exist_ok=True)
@@ -236,11 +264,8 @@ def copy_keepers(store: Store, library_id: int, dest: str) -> ExportResult:
         if not src.exists():
             result.errors.append(f"missing: {src}")
             continue
-        out = target / src.name
-        if out.exists():
-            out = target / f"{src.stem}_{row['id']}{src.suffix}"
         try:
-            shutil.copy2(src, out)
+            _copy_exclusive(src, target, int(row["id"]))
             result.copied += 1
         except OSError as exc:
             result.errors.append(f"{src.name}: {exc}")

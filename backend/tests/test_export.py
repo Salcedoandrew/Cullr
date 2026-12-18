@@ -87,6 +87,34 @@ def test_copy_keepers_creates_one_file_per_keeper(library, tmp_path):
     assert len(list(dest.iterdir())) == len(keepers)
 
 
+def test_copy_keepers_never_overwrites_an_existing_file(library, tmp_path):
+    """Brief #5: the <stem>_<id> fallback was chosen without checking it too
+    was free, so a repeat export could overwrite an earlier delivery."""
+    store, library_id, _folder = library
+    dest = tmp_path / "delivery"
+    dest.mkdir()
+    keeper = next(r for r in store.photos(library_id) if r["verdict"] == "keep")
+    name = Path(keeper["path"]).name
+    stem, suffix = Path(name).stem, Path(name).suffix
+    (dest / name).write_bytes(b"earlier delivery")
+    (dest / f"{stem}_{keeper['id']}{suffix}").write_bytes(b"fallback taken too")
+
+    result = copy_keepers(store, library_id, str(dest))
+    assert result.errors == []
+    assert (dest / name).read_bytes() == b"earlier delivery"
+    assert (dest / f"{stem}_{keeper['id']}{suffix}").read_bytes() == b"fallback taken too"
+    delivered = [p for p in dest.iterdir()
+                 if p.read_bytes() not in (b"earlier delivery", b"fallback taken too")]
+    assert len(delivered) == result.copied
+
+    # And again: a second export adds new files, overwriting none of the first.
+    before = {p.name: p.read_bytes() for p in dest.iterdir()}
+    again = copy_keepers(store, library_id, str(dest))
+    assert again.copied == result.copied
+    for filename, data in before.items():
+        assert (dest / filename).read_bytes() == data
+
+
 def test_csv_report_matches_photo_count(library, tmp_path):
     store, library_id, _folder = library
     target = tmp_path / "report.csv"
