@@ -13,7 +13,7 @@ describe("launch token handling", () => {
   it("exchanges ?token= for the cookie and stores nothing", async () => {
     window.sessionStorage.setItem("cullr_token", "stale-copy");
     window.history.replaceState(null, "", "/?token=launch-secret");
-    const fetchMock = vi.fn(async () =>
+    const fetchMock = vi.fn(async (..._args: unknown[]) =>
       new Response(JSON.stringify({ ok: true }), { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
 
@@ -21,9 +21,7 @@ describe("launch token handling", () => {
     await api.api.capabilities();
 
     // Bootstrap: one POST presenting the token in a header.
-    const [bootstrapPath, bootstrapInit] = fetchMock.mock.calls[0] as [
-      string, RequestInit,
-    ];
+    const [bootstrapPath, bootstrapInit] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
     expect(bootstrapPath).toBe("/api/session");
     expect(bootstrapInit.method).toBe("POST");
     expect(
@@ -32,7 +30,7 @@ describe("launch token handling", () => {
 
     // The real call carries no token at all — the cookie does the work —
     // but does carry the CSRF custom header.
-    const [, callInit] = fetchMock.mock.calls[1] as [string, RequestInit];
+    const [, callInit] = fetchMock.mock.calls[1] as unknown as [string, RequestInit];
     const headers = callInit.headers as Record<string, string>;
     expect(headers["X-Cullr-Token"]).toBeUndefined();
     expect(headers["X-Cullr-Request"]).toBe("1");
