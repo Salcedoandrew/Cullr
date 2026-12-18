@@ -147,3 +147,55 @@ def test_serve_refuses_a_non_loopback_host(capsys):
     args = SimpleNamespace(host="0.0.0.0", port=8000, data_dir=None)
     assert cmd_serve(args) == 2
     assert "non-loopback" in capsys.readouterr().err
+
+
+def test_manifest_cannot_point_at_another_release_or_repo():
+    """A manifest claiming a new version but naming an old release's .dmg
+    (silent downgrade) or another repo's asset is refused, even though its
+    hash would match its own manifest."""
+    import pytest
+
+    from culler import update
+
+    base = {
+        "version": "9.9.9",
+        "filename": "Cullr-9.9.9-arm64.dmg",
+        "sha256": "a" * 64,
+    }
+    good = {**base, "url": "https://github.com/Salcedoandrew/cullr/"
+            "releases/download/v9.9.9/Cullr-9.9.9-arm64.dmg"}
+    assert update.validate_manifest(good)["version"] == "9.9.9"
+    for bad_url in (
+        # Older release wearing a newer version claim.
+        "https://github.com/Salcedoandrew/cullr/releases/download/"
+        "v0.1.0/Cullr-9.9.9-arm64.dmg",
+        # Another repo's release asset.
+        "https://github.com/someone/else/releases/download/"
+        "v9.9.9/Cullr-9.9.9-arm64.dmg",
+        # Release-host URL that is not a release download at all.
+        "https://objects.githubusercontent.com/whatever/Cullr-9.9.9-arm64.dmg",
+    ):
+        with pytest.raises(update.UpdateError):
+            update.validate_manifest({**base, "url": bad_url})
+    with pytest.raises(update.UpdateError):
+        update.validate_manifest(
+            {**good, "notes_url": "https://github.com/someone/else"})
+
+
+def test_update_redirects_stay_on_https_release_hosts():
+    """urllib follows redirects anywhere by default; ours re-checks."""
+    import pytest
+
+    from culler import update
+
+    handler = update._ReleaseRedirectHandler()
+    for bad in ("http://github.com/x.dmg", "https://evil.example.com/x.dmg"):
+        with pytest.raises(update.UpdateError):
+            handler.redirect_request(None, None, 302, "Found", {}, bad)
+    import urllib.request
+
+    allowed = handler.redirect_request(
+        urllib.request.Request("https://github.com/x"),
+        None, 302, "Found", {},
+        "https://release-assets.githubusercontent.com/x.dmg")
+    assert allowed.full_url == "https://release-assets.githubusercontent.com/x.dmg"
