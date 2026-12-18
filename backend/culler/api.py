@@ -462,11 +462,40 @@ class SceneModelInstaller:
                 self._error = f"{type(exc).__name__}: {exc}"
 
 
-# Hostnames this service will answer to. Loopback only, plus Starlette's
-# TestClient default so the test harness keeps working — the token below is
-# still required, so a rebound name gains nothing from the allowance.
-_ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1", "testserver"}
-_ALLOWED_ORIGIN_HOSTS = {"127.0.0.1", "localhost", "::1"}
+# Hostnames this service will answer to. Loopback only — no test-harness
+# allowance in production code; tests set their client's base URL to
+# 127.0.0.1 like every real caller.
+_ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1"}
+# The Vite dev server is the one cross-origin caller (it proxies /api to the
+# backend, so in practice requests arrive same-origin; this covers a direct
+# fetch as well). Any other loopback port is some other local app and is
+# refused as an Origin: "loopback" alone is not "this app".
+_DEV_ORIGINS = {"http://localhost:5173", "http://127.0.0.1:5173"}
+_COOKIE_NAME = "cullr_token"
+
+
+def _token_matches(supplied: str | None, token: str) -> bool:
+    """Constant-time token check that cannot raise on non-ASCII input
+    (compare_digest on str rejects it, which turned a junk header into a
+    500 instead of a 401)."""
+    if not supplied:
+        return False
+    return hmac.compare_digest(supplied.encode("utf-8", "surrogatepass"),
+                               token.encode("utf-8"))
+
+
+def _set_token_cookie(response, token: str) -> None:
+    """The one credential the browser holds: HttpOnly (page JS cannot read
+    it), SameSite=strict (no cross-site request carries it), session-scoped
+    (no expiry — it dies with the browser, like the per-launch token dies
+    with the process), Path=/ (fetches and <img> previews alike).
+
+    Secure is deliberately omitted: the service is plain HTTP on loopback,
+    and whether WKWebView honours Secure cookies over http://127.0.0.1 is
+    unverified — setting it could silently break desktop auth. On loopback
+    there is no network hop for Secure to protect."""
+    response.set_cookie(_COOKIE_NAME, token, httponly=True,
+                        samesite="strict", path="/", secure=False)
 
 
 def _hostname(value: str) -> str:
@@ -484,12 +513,16 @@ def create_app(data_dir: Path | None = None,
     the bundle it is running from. It stays None for the headless server.
 
     ``auth_token`` is the per-launch capability token every /api/ call must
-    present (header ``X-Cullr-Token``, the ``cullr_token`` cookie the UI
-    bootstraps from ``/?token=…``, or a ``token`` query parameter for image
-    URLs). Callers that launch the service generate it and hand it only to
-    their own window/terminal; when omitted one is generated here and read
-    back from ``app.state.auth_token``. Loopback binding plus CORS was not
-    an authorization boundary: any local process, and any website via DNS
+    present, as the ``X-Cullr-Token`` header (scripts, smoke tests) or the
+    HttpOnly ``cullr_token`` cookie (the UI). The cookie is bootstrapped
+    exactly once — the desktop window's ``GET /?token=…`` load, or the dev
+    UI exchanging the token from its URL via ``POST /api/session`` — and a
+    ``token`` query parameter is never accepted on /api/ itself, so the
+    credential stays out of image URLs, history, referers and logs.
+    Callers that launch the service generate it and hand it only to their
+    own window/terminal; when omitted one is generated here and read back
+    from ``app.state.auth_token``. Loopback binding plus CORS was not an
+    authorization boundary: any local process, and any website via DNS
     rebinding, could drive the filesystem endpoints (brief #7).
     """
     token = auth_token or secrets.token_urlsafe(32)
@@ -507,37 +540,82 @@ def create_app(data_dir: Path | None = None,
     app.state.store = store
     app.state.runner = runner
     app.state.updates = updates
+    # CORS exists only for the Vite dev origin. Credentials stay off: the
+    # dev UI reaches the API same-origin through Vite's proxy, so no
+    # cross-origin response ever needs the cookie — and with credentials
+    # off, another app squatting on :5173 cannot read API responses either.
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_origins=sorted(_DEV_ORIGINS),
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type", "X-Cullr-Token", "X-Cullr-Request"],
     )
 
     @app.middleware("http")
     async def _guard(request: Request, call_next):
-        # Host first: a DNS-rebound name must not reach the API at all.
-        host = _hostname(request.headers.get("host", ""))
-        if host and host not in _ALLOWED_HOSTS:
+        # Host first: a DNS-rebound name must not reach the API at all. A
+        # missing Host is refused too — every real caller sends one.
+        host_header = request.headers.get("host", "")
+        if _hostname(host_header) not in _ALLOWED_HOSTS:
             return JSONResponse({"detail": "forbidden host"}, status_code=403)
         origin = request.headers.get("origin")
-        if origin and (urlparse(origin).hostname or "") not in _ALLOWED_ORIGIN_HOSTS:
-            return JSONResponse({"detail": "forbidden origin"}, status_code=403)
-        query_token = request.query_params.get("token")
-        if request.url.path.startswith("/api/") and request.method != "OPTIONS":
-            supplied = (request.headers.get("x-cullr-token")
-                        or request.cookies.get("cullr_token")
-                        or query_token or "")
-            if not hmac.compare_digest(supplied, token):
+        if origin:
+            parsed = urlparse(origin)
+            same_origin = (parsed.scheme == "http"
+                           and parsed.netloc.lower() == host_header.lower())
+            if not same_origin and origin not in _DEV_ORIGINS:
+                return JSONResponse({"detail": "forbidden origin"},
+                                    status_code=403)
+        # A CORS preflight carries no credentials by design; it is the only
+        # unauthenticated /api/ request, and the Origin check above already
+        # confined it to the dev origin / same origin.
+        is_preflight = (request.method == "OPTIONS" and origin
+                        and request.headers.get("access-control-request-method"))
+        if request.url.path.startswith("/api/") and not is_preflight:
+            via_header = _token_matches(request.headers.get("x-cullr-token"),
+                                        token)
+            via_cookie = _token_matches(request.cookies.get(_COOKIE_NAME),
+                                        token)
+            if not (via_header or via_cookie):
                 return JSONResponse(
                     {"detail": "missing or invalid launch token"},
                     status_code=401)
+            # CSRF: a cookie alone must not authorise a mutation. SameSite
+            # already withholds the cookie cross-site, but a page served
+            # from another port on this same loopback host is same-site and
+            # could form-POST to us. Requiring a custom header forces a
+            # CORS preflight, which only the dev origin passes. Header-token
+            # callers (scripts) are not ambient credentials and are exempt.
+            if (request.method not in ("GET", "HEAD", "OPTIONS")
+                    and not via_header
+                    and request.headers.get("x-cullr-request") != "1"):
+                return JSONResponse({"detail": "missing request header"},
+                                    status_code=403)
         response = await call_next(request)
-        if query_token and hmac.compare_digest(query_token, token):
-            # The desktop window loads /?token=… once; from here the cookie
-            # carries fetches and <img> previews, which cannot set headers.
-            response.set_cookie("cullr_token", token, httponly=True,
-                                samesite="strict", path="/")
+        # One-time cookie bootstrap: the desktop window's initial load.
+        # Only GET / may do this — never an /api/ URL, so the token cannot
+        # ride along on image or fetch URLs into history/logs/referers.
+        if (request.method == "GET" and request.url.path == "/"
+                and _token_matches(request.query_params.get("token"), token)):
+            _set_token_cookie(response, token)
+            response.headers["Cache-Control"] = "no-store"
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        return response
+
+    @app.post("/api/session")
+    def session() -> JSONResponse:
+        """Exchange a header-presented launch token for the HttpOnly cookie.
+
+        The dev UI (Vite on :5173, proxied) cannot get the cookie from its
+        page load the way the desktop window does, so it posts the token
+        from its URL here once, in a header, and keeps no JS-readable copy.
+        The guard has already authenticated the request."""
+        response = JSONResponse({"ok": True})
+        _set_token_cookie(response, token)
+        response.headers["Cache-Control"] = "no-store"
         return response
 
     @app.get("/api/capabilities")

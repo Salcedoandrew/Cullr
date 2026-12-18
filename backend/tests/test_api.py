@@ -11,7 +11,7 @@ from culler.api import create_app
 @pytest.fixture
 def client(tmp_path):
     app = create_app(tmp_path / "data")
-    with TestClient(app, headers={"X-Cullr-Token": app.state.auth_token}) as test_client:
+    with TestClient(app, base_url="http://127.0.0.1", headers={"X-Cullr-Token": app.state.auth_token}) as test_client:
         yield test_client
 
 
@@ -539,7 +539,7 @@ def test_semantic_dedup_round_trips_with_the_library(tmp_path):
     root = tmp_path / "shoot"
     root.mkdir()
     app = create_app(tmp_path / "data")
-    with TestClient(app, headers={"X-Cullr-Token": app.state.auth_token}) as client:
+    with TestClient(app, base_url="http://127.0.0.1", headers={"X-Cullr-Token": app.state.auth_token}) as client:
         created = client.post("/api/libraries", json={
             "path": str(root),
             "settings": {"semantic_dedup": True, "embedding_threshold": 0.9},
@@ -597,7 +597,7 @@ def test_api_requires_the_per_launch_token(tmp_path):
     """Brief #7: loopback + CORS is not authorization. A local process (or a
     website) without the launch token gets nothing, filesystem included."""
     app = create_app(tmp_path / "data")
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1") as client:
         assert client.get("/api/capabilities").status_code == 401
         assert client.get("/api/libraries").status_code == 401
         created = client.post("/api/folders",
@@ -617,7 +617,7 @@ def test_api_rejects_foreign_host_and_origin(tmp_path):
     the token, so a rebound name cannot drive the service."""
     app = create_app(tmp_path / "data")
     headers = {"X-Cullr-Token": app.state.auth_token}
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1") as client:
         rebound = client.get("/api/capabilities",
                              headers={**headers, "Host": "evil.example.com"})
         assert rebound.status_code == 403
@@ -633,11 +633,17 @@ def test_api_rejects_foreign_host_and_origin(tmp_path):
 
 def test_token_query_bootstraps_a_cookie_for_the_ui(tmp_path):
     """The desktop window loads /?token=… once; the cookie then carries the
-    UI's fetches and <img> previews, which cannot set headers."""
+    UI's fetches and <img> previews, which cannot set headers. The query
+    token itself is never accepted on /api/ — it must not ride image URLs
+    into history, logs, or referers."""
     app = create_app(tmp_path / "data")
-    with TestClient(app) as client:
-        boot = client.get("/api/capabilities",
-                          params={"token": app.state.auth_token})
-        assert boot.status_code == 200
-        assert "cullr_token" in boot.headers.get("set-cookie", "")
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        assert client.get("/api/capabilities",
+                          params={"token": app.state.auth_token}
+                          ).status_code == 401
+        boot = client.get("/", params={"token": app.state.auth_token})
+        cookie = boot.headers.get("set-cookie", "")
+        assert "cullr_token=" in cookie
+        assert "httponly" in cookie.lower()
+        assert "samesite=strict" in cookie.lower()
         assert client.get("/api/libraries").status_code == 200
