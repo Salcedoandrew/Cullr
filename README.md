@@ -287,8 +287,9 @@ cd frontend && npm install && npm run build && cd ..
 .venv/bin/python -m culler.cli serve --port 8000
 ```
 
-Open <http://127.0.0.1:8000> and drop a shoot folder onto the import screen —
-or paste a path and press **Import**.
+Open the URL `serve` prints (it carries a per-launch token — the local API
+requires it, so other processes and websites cannot drive it) and drop a
+shoot folder onto the import screen — or paste a path and press **Import**.
 
 Without the `[faces]` extra everything still works except closed-eye detection:
 the UI says so and the rest of the pipeline (blur, exposure, duplicates, groups)
@@ -297,8 +298,9 @@ is unchanged.
 ### Front-end development
 
 ```bash
-.venv/bin/python -m culler.cli serve --port 8000     # terminal 1
+.venv/bin/python -m culler.cli serve --port 8000     # terminal 1 (prints a token URL)
 cd frontend && npm run dev                           # terminal 2 → :5173 (proxied)
+# open http://127.0.0.1:5173/?token=<token from terminal 1> once
 ```
 
 ### The Mac app from source

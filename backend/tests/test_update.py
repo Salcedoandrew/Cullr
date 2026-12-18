@@ -519,7 +519,7 @@ def test_update_endpoints_drive_the_state_machine(tmp_path, photo_dir):
         return path
 
     updates._downloader = downloader
-    with TestClient(app) as client:
+    with TestClient(app, headers={"X-Cullr-Token": app.state.auth_token}) as client:
         assert client.get("/api/update").json()["phase"] == "idle"
         assert client.get("/api/capabilities").json()["version"] == update.__version__
 
@@ -562,7 +562,7 @@ def test_install_over_the_api_asks_the_desktop_app_to_quit(tmp_path):
     monkey = pytest.MonkeyPatch()
     monkey.setattr(update.subprocess, "Popen", lambda args, **kwargs: launched.append(args))
     try:
-        with TestClient(app) as client:
+        with TestClient(app, headers={"X-Cullr-Token": app.state.auth_token}) as client:
             client.post("/api/update/check")
             client.post("/api/update/download")
             for _ in range(100):

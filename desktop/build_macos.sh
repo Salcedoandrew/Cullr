@@ -60,7 +60,7 @@ cleanup() { kill "$SERVICE_PID" 2>/dev/null || true; rm -rf "$SMOKE_DATA"; }
 trap cleanup EXIT
 BASE=""
 for _ in $(seq 1 120); do
-  BASE="$(sed -n 's/^ready \(http:\/\/[0-9.]*:[0-9]*\)$/\1/p' "$LOG" | head -1)"
+  BASE="$(sed -n 's/^ready \(http:\/\/[0-9.]*:[0-9]*\)\/?token=.*/\1/p' "$LOG" | head -1)"
   [ -n "$BASE" ] && break
   if ! kill -0 "$SERVICE_PID" 2>/dev/null; then
     echo "bundled app exited during startup:" >&2; cat "$LOG" >&2; exit 1
@@ -69,7 +69,8 @@ for _ in $(seq 1 120); do
 done
 [ -n "$BASE" ] || { echo "bundled app never reported ready:" >&2; cat "$LOG" >&2; exit 1; }
 
-CAPS="$(curl -fsS "$BASE/api/capabilities")"
+TOKEN="$(sed -n 's/^ready .*token=\([A-Za-z0-9_-]*\)$/\1/p' "$LOG" | head -1)"
+CAPS="$(curl -fsS -H "X-Cullr-Token: $TOKEN" "$BASE/api/capabilities")"
 case "$CAPS" in
   *'"faces":true'*) echo "faces: available" ;;
   *) echo "face model did not load inside the bundle: $CAPS" >&2; exit 1 ;;
