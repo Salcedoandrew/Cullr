@@ -147,7 +147,10 @@ def cmd_serve(args) -> int:
     token = secrets.token_urlsafe(32)
     app = create_app(data_dir, auth_token=token)
     print(f"Cullr: open http://{args.host}:{args.port}/?token={token}")
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    # access_log off: the bootstrap URL carries the token, and an access log
+    # would copy it into terminal scrollback / any captured log file.
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info",
+                access_log=False)
     return 0
 
 
