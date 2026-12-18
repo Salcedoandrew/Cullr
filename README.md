@@ -71,7 +71,10 @@ port that closes with the window.
   before culling, with an optional second copy to a backup folder you choose,
   so the card can be reformatted while you review. Originals are never
   modified, and a rescan reuses the same working copy — even if the source
-  folder is gone.
+  folder is gone. Each copy is written to a temporary file, SHA-256-verified
+  against the source, then atomically renamed into place, so an interruption
+  never leaves a partial photo where a good copy was; a rescan reuses a copy
+  only when size and nanosecond modification time both match.
 * **Finder-style folder picker** — places sidebar (recents, favourites, network
   shares, volumes), an icon or list browser with real thumbnails, item counts
   and image dimensions, a breadcrumb menu, search, and **New Folder** — a name
