@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import secrets
 import shutil
@@ -136,17 +137,35 @@ def cmd_scan(args) -> int:
     return 0
 
 
+def _is_loopback_host(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def cmd_serve(args) -> int:
     import uvicorn
 
     from .api import create_app
 
+    # Loopback only, enforced rather than documented: this service can read
+    # and write the whole filesystem, and its token is a bearer credential
+    # printed to a terminal. Binding it to a LAN address would expose both
+    # to the network; there is no supported remote mode.
+    if not _is_loopback_host(args.host):
+        print(f"refusing to serve on non-loopback host {args.host!r}: "
+              f"Cullr is a local-only service", file=sys.stderr)
+        return 2
     data_dir = Path(args.data_dir).expanduser() if args.data_dir else default_data_dir()
     # Per-launch token (brief #7): printed once for the operator's browser,
     # never stored. The service is loopback-only by design.
     token = secrets.token_urlsafe(32)
     app = create_app(data_dir, auth_token=token)
-    print(f"Cullr: open http://{args.host}:{args.port}/?token={token}")
+    shown_host = f"[{args.host}]" if ":" in args.host else args.host
+    print(f"Cullr: open http://{shown_host}:{args.port}/?token={token}")
     # access_log off: the bootstrap URL carries the token, and an access log
     # would copy it into terminal scrollback / any captured log file.
     uvicorn.run(app, host=args.host, port=args.port, log_level="info",

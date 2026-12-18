@@ -129,3 +129,21 @@ def test_junk_token_is_a_401_not_a_500(tmp_path):
         response = client.get("/api/capabilities",
                               headers={b"X-Cullr-Token": "café".encode("latin-1")})
         assert response.status_code == 401
+
+
+def test_serve_refuses_a_non_loopback_host(capsys):
+    """culler serve --host 0.0.0.0 would put a filesystem API and its bearer
+    token on the LAN; loopback-only is enforced, not just documented."""
+    from types import SimpleNamespace
+
+    from culler.cli import _is_loopback_host, cmd_serve
+
+    assert _is_loopback_host("127.0.0.1")
+    assert _is_loopback_host("::1")
+    assert _is_loopback_host("localhost")
+    assert not _is_loopback_host("0.0.0.0")
+    assert not _is_loopback_host("192.168.1.10")
+    assert not _is_loopback_host("example.com")
+    args = SimpleNamespace(host="0.0.0.0", port=8000, data_dir=None)
+    assert cmd_serve(args) == 2
+    assert "non-loopback" in capsys.readouterr().err
