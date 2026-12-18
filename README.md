@@ -131,6 +131,10 @@ port that closes with the window.
   cutoff; a 0–100 strictness rescales them for the shoot at hand.
 * **Resumable, idempotent scans** — unchanged files are reused, human decisions
   survive a rescan, re-analysis is opt-in, and a running scan can be cancelled.
+  A photo whose contents changed is re-analysed rather than keeping its old
+  scores, and files deleted, moved or newly excluded since the last scan are
+  marked missing and drop out of review, statistics and exports, with their
+  human decisions kept in case the file comes back.
 * **Pause, cancel, resume** — *Pause* stops a running cull at the next frame
   boundary and keeps every frame it had already analysed; *Resume* starts it
   again and only looks at what was left. *Cancel* ends the scan outright behind a
@@ -233,7 +237,9 @@ port that closes with the window.
   focal length and orientation are read, and rotation is applied before scoring.
 * **Speed** — roughly 4–8 photos/second on an M-series laptop, CPU only (8
   threads), so a 1,000-frame shoot analyses in a few minutes.
-* **Privacy** — no uploads, no account and no telemetry; model weights are
+* **Privacy** — no uploads, no account and no telemetry. The local service
+  only answers this launch of the app: every request needs a per-launch token,
+  and foreign hosts and origins are refused. Model weights are
   downloaded only when you run `fetch-model` / `fetch-scene-model` or switch on
   the scene-model toggle yourself, and after that the app makes no network calls.
 * **Headless** — the same engine from a terminal: `culler scan

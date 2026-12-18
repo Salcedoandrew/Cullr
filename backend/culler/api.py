@@ -502,7 +502,7 @@ def create_app(data_dir: Path | None = None,
     cache_dir = data_dir / "previews"
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    app = FastAPI(title="Cullr — AI photo culling", version="0.15.1")
+    app = FastAPI(title="Cullr — AI photo culling", version="0.15.2")
     app.state.auth_token = token
     app.state.store = store
     app.state.runner = runner
