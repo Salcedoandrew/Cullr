@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import os
+import secrets
 import plistlib
 import re
 import subprocess
@@ -13,10 +15,11 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image as PILImage
 from pydantic import BaseModel, Field
@@ -459,11 +462,37 @@ class SceneModelInstaller:
                 self._error = f"{type(exc).__name__}: {exc}"
 
 
+# Hostnames this service will answer to. Loopback only, plus Starlette's
+# TestClient default so the test harness keeps working — the token below is
+# still required, so a rebound name gains nothing from the allowance.
+_ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1", "testserver"}
+_ALLOWED_ORIGIN_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _hostname(value: str) -> str:
+    value = value.strip().lower()
+    if value.startswith("["):
+        return value[1:].split("]", 1)[0]
+    return value.rsplit(":", 1)[0] if value.count(":") == 1 else value
+
+
 def create_app(data_dir: Path | None = None,
-               on_quit: Callable[[], None] | None = None) -> FastAPI:
+               on_quit: Callable[[], None] | None = None,
+               auth_token: str | None = None) -> FastAPI:
     """Build the service. ``on_quit`` is how an install asks the desktop app to
     close its window: the updater needs this process gone before it can replace
-    the bundle it is running from. It stays None for the headless server."""
+    the bundle it is running from. It stays None for the headless server.
+
+    ``auth_token`` is the per-launch capability token every /api/ call must
+    present (header ``X-Cullr-Token``, the ``cullr_token`` cookie the UI
+    bootstraps from ``/?token=…``, or a ``token`` query parameter for image
+    URLs). Callers that launch the service generate it and hand it only to
+    their own window/terminal; when omitted one is generated here and read
+    back from ``app.state.auth_token``. Loopback binding plus CORS was not
+    an authorization boundary: any local process, and any website via DNS
+    rebinding, could drive the filesystem endpoints (brief #7).
+    """
+    token = auth_token or secrets.token_urlsafe(32)
     data_dir = Path(data_dir) if data_dir else default_data_dir()
     data_dir.mkdir(parents=True, exist_ok=True)
     store = Store(data_dir / "catalog.db")
@@ -474,6 +503,7 @@ def create_app(data_dir: Path | None = None,
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     app = FastAPI(title="Cullr — AI photo culling", version="0.15.1")
+    app.state.auth_token = token
     app.state.store = store
     app.state.runner = runner
     app.state.updates = updates
@@ -483,6 +513,32 @@ def create_app(data_dir: Path | None = None,
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def _guard(request: Request, call_next):
+        # Host first: a DNS-rebound name must not reach the API at all.
+        host = _hostname(request.headers.get("host", ""))
+        if host and host not in _ALLOWED_HOSTS:
+            return JSONResponse({"detail": "forbidden host"}, status_code=403)
+        origin = request.headers.get("origin")
+        if origin and (urlparse(origin).hostname or "") not in _ALLOWED_ORIGIN_HOSTS:
+            return JSONResponse({"detail": "forbidden origin"}, status_code=403)
+        query_token = request.query_params.get("token")
+        if request.url.path.startswith("/api/") and request.method != "OPTIONS":
+            supplied = (request.headers.get("x-cullr-token")
+                        or request.cookies.get("cullr_token")
+                        or query_token or "")
+            if not hmac.compare_digest(supplied, token):
+                return JSONResponse(
+                    {"detail": "missing or invalid launch token"},
+                    status_code=401)
+        response = await call_next(request)
+        if query_token and hmac.compare_digest(query_token, token):
+            # The desktop window loads /?token=… once; from here the cookie
+            # carries fetches and <img> previews, which cannot set headers.
+            response.set_cookie("cullr_token", token, httponly=True,
+                                samesite="strict", path="/")
+        return response
 
     @app.get("/api/capabilities")
     def capabilities() -> dict:

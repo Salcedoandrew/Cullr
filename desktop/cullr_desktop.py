@@ -23,6 +23,7 @@ import argparse
 import json
 import logging
 import os
+import secrets
 import socket
 import sys
 import threading
@@ -67,11 +68,15 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _wait_until_ready(base_url: str, timeout: float = READY_TIMEOUT) -> bool:
+def _wait_until_ready(base_url: str, timeout: float = READY_TIMEOUT,
+                      auth_token: str = "") -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
-            with urllib.request.urlopen(base_url + "/api/capabilities", timeout=2) as response:
+            request = urllib.request.Request(
+                base_url + "/api/capabilities",
+                headers={"X-Cullr-Token": auth_token})
+            with urllib.request.urlopen(request, timeout=2) as response:
                 if response.status == 200:
                     return True
         except (urllib.error.URLError, OSError):
@@ -93,13 +98,13 @@ def _configure_logging(data_dir: Path) -> Path:
     return log_path
 
 
-def _start_service(data_dir: Path, port: int, on_quit=None):
+def _start_service(data_dir: Path, port: int, on_quit=None, auth_token: str = ""):
     """Build the app and run uvicorn on a worker thread."""
     import uvicorn
 
     from culler.api import create_app
 
-    application = create_app(data_dir, on_quit=on_quit)
+    application = create_app(data_dir, on_quit=on_quit, auth_token=auth_token)
     server = uvicorn.Server(uvicorn.Config(application, host="127.0.0.1", port=port,
                                            log_level="warning", access_log=False))
     thread = threading.Thread(target=server.run, name="cullr-server", daemon=True)
@@ -262,14 +267,19 @@ def main(argv: list[str] | None = None) -> int:
 
     port = args.port or _free_port()
     base_url = f"http://127.0.0.1:{port}"
+    # Per-launch capability token (brief #7): only this process and its own
+    # window know it, so other local processes cannot drive the API.
+    auth_token = secrets.token_urlsafe(32)
     log.info("starting on %s (data %s)", base_url, data_dir)
 
     if args.server_only:
-        server, service = _start_service(data_dir, port)
-        if not _wait_until_ready(base_url):
+        server, service = _start_service(data_dir, port, auth_token=auth_token)
+        if not _wait_until_ready(base_url, auth_token=auth_token):
             print(f"{APP_NAME}: the local service did not start; see {log_path}", file=sys.stderr)
             return 1
-        print(f"ready {base_url}", flush=True)
+        # The token rides the ready line so the packaging smoke tests (its
+        # only readers) can authenticate; it dies with this process.
+        print(f"ready {base_url}/?token={auth_token}", flush=True)
         try:
             while service.is_alive():
                 time.sleep(1.0)
@@ -315,12 +325,15 @@ def main(argv: list[str] | None = None) -> int:
     def boot() -> None:
         try:
             server, service = _start_service(
-                data_dir, port, on_quit=lambda: _quit_for_update(window, log))
+                data_dir, port, on_quit=lambda: _quit_for_update(window, log),
+                auth_token=auth_token)
             state["server"] = server
             state["service"] = service
-            if not _wait_until_ready(base_url):
+            if not _wait_until_ready(base_url, auth_token=auth_token):
                 raise RuntimeError("the local service did not answer in time")
-            window.load_url(base_url)
+            # One token-bearing load; the cookie it sets carries the UI from
+            # here, and the frontend strips the token from the address.
+            window.load_url(f"{base_url}/?token={auth_token}")
             log.info("UI loaded from %s", base_url)
         except Exception as exc:  # surfaced in the window, not silently in a log
             log.exception("startup failed")

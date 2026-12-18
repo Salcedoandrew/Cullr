@@ -13,8 +13,10 @@ without decoding a single image.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -462,6 +464,45 @@ def read_failure_sample(errors: list[str]) -> str | None:
     return None
 
 
+def _copy_verified_atomic(source: Path, target: Path,
+                          cancel_event: threading.Event,
+                          pause_event: threading.Event) -> bool:
+    """Copy one file via a same-folder temp, verified, then renamed.
+
+    The destination is only ever replaced by a complete, hash-verified copy:
+    an interruption (or cancel/pause mid-file) removes the temp and leaves
+    whatever was there before untouched. Returns False when cancelled or
+    paused before the rename. Metadata (mtime) is preserved on the temp
+    before renaming, so the content key still recognises the copy.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    handle, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        digest = hashlib.sha256()
+        with os.fdopen(handle, "wb") as dst, source.open("rb") as src:
+            while chunk := src.read(1024 * 1024):
+                if cancel_event.is_set() or pause_event.is_set():
+                    return False
+                digest.update(chunk)
+                dst.write(chunk)
+            dst.flush()
+            os.fsync(dst.fileno())
+        # Verify what actually landed, not what we meant to write.
+        check = hashlib.sha256()
+        with tmp.open("rb") as fh:
+            while chunk := fh.read(1024 * 1024):
+                check.update(chunk)
+        if check.digest() != digest.digest():
+            raise OSError("verification failed: copied bytes differ from source")
+        shutil.copystat(source, tmp)
+        os.replace(tmp, target)
+        return True
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def ingest_copy(source: Path, dest: Path, *, recursive: bool, extensions: set[str],
                 progress: ProgressCb | None = None,
                 cancel_event: threading.Event | None = None,
@@ -470,10 +511,14 @@ def ingest_copy(source: Path, dest: Path, *, recursive: bool, extensions: set[st
 
     Only files the import admits (the extension filter, the recursive flag)
     are copied, and only when the destination is missing one or the source
-    changed (size or mtime) — a rescan reuses the working copy instead of
-    copying it again. ``copy2`` preserves mtime, which is what the content key
-    is built from, so a copied file is still recognised as unchanged. The
-    source is only ever read: originals are never modified.
+    changed — a rescan reuses the working copy instead of copying it again.
+    Reuse requires the same size and the same nanosecond mtime (brief #8:
+    whole-second mtime missed same-size edits inside one second). Copies are
+    written to a temp file, SHA-256-verified against the source bytes, and
+    atomically renamed over the destination, so an interruption never leaves
+    a partial target. The source is only ever read: originals are never
+    modified. Note the reuse check trusts size + ns-mtime, as the content
+    key does; it does not re-hash the whole shoot on every rescan.
     """
     from .imaging import iter_images
 
@@ -490,12 +535,12 @@ def ingest_copy(source: Path, dest: Path, *, recursive: bool, extensions: set[st
             stat = path.stat()
             if (target.exists() and target.is_file()
                     and target.stat().st_size == stat.st_size
-                    and int(target.stat().st_mtime) == int(stat.st_mtime)):
+                    and target.stat().st_mtime_ns == stat.st_mtime_ns):
                 reused += 1
-            else:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(path, target)
+            elif _copy_verified_atomic(path, target, cancel_event, pause_event):
                 copied += 1
+            else:
+                break  # cancelled/paused mid-file; old copy (if any) intact
         except OSError as exc:
             raise ValueError(f"cannot copy {path.name}: {exc}") from exc
         if index % 100 == 0 or index == len(files):
@@ -608,7 +653,14 @@ def run_scan(
     files = iter_images(effective_root, recursive=settings.recursive,
                         extensions=settings.import_extensions())
     result.total = len(files)
+    # Reconcile before anything else reads the catalog: rows for deleted,
+    # moved or newly excluded files are marked missing (decisions preserved)
+    # so review, stats and export stop showing them (brief #6).
+    store.reconcile_photos(library_id, [str(path) for path in files])
     if not files:
+        store.replace_groups(library_id, [])
+        store.replace_persons(library_id, [])
+        store.update_library_settings(library_id, settings.to_dict())
         progress("done", 0, 0, "No images found")
         return result
 
@@ -624,9 +676,15 @@ def run_scan(
             key = content_key(path)
         except OSError:
             continue
+        # The previous key must be read before upsert_photo overwrites it:
+        # comparing against the row afterwards always matches, so a replaced
+        # frame would keep the old scores, faces and verdict (brief #1).
+        previous = stored_by_path.get(str(path))
         photo_id = store.upsert_photo(library_id, path, key, st.st_size, st.st_mtime)
         row = store.stored_analysis_for(photo_id)
-        reuse = (not force and row is not None and row["content_key"] == key
+        reuse = (not force and previous is not None
+                 and previous["content_key"] == key
+                 and row is not None
                  and row["analysis_version"] == ANALYSIS_VERSION
                  and row["error"] is None and row["sharpness"] is not None)
         if reuse:

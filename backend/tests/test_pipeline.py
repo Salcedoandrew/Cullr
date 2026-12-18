@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ from culler.metrics.faces import FaceMetrics
 from culler.metrics.technical import TechnicalMetrics
 from culler.imaging import ImageMeta
 from culler.pipeline import AnalysedPhoto, plan, run_scan
+from tests.conftest import blur, make_scene, save_jpeg
 
 
 @pytest.fixture
@@ -68,11 +70,80 @@ def test_rescan_reuses_analysis_and_keeps_human_decisions(store, photo_dir):
     assert again["star"] == 5
 
 
+def test_a_changed_photo_is_reanalysed_on_rescan(store, photo_dir):
+    """Brief #1: upsert must not overwrite the stored content key before the
+    reuse check compares it, or a replaced frame keeps its old scores."""
+    library_id, _first = scan(store, photo_dir)
+    before = next(r for r in store.photos(library_id)
+                  if r["filename"] == "IMG_0200.jpg")
+    store.set_user_decision(before["id"], "pick", star=4)
+
+    target = photo_dir / "IMG_0200.jpg"
+    save_jpeg(target, blur(make_scene(13), 8.0), "2024:05:01 11:00:00")
+    stat = target.stat()
+    os.utime(target, (stat.st_atime + 10, stat.st_mtime + 10))
+
+    _id, second = scan(store, photo_dir)
+    assert second.analysed == 1
+    assert second.reused == second.total - 1
+    after = store.photo_row(before["id"])
+    assert after["sharpness"] < before["sharpness"]
+    # The human decision is about the frame, not the bytes: it survives.
+    assert after["user_decision"] == "pick"
+    assert after["star"] == 4
+
+
 def test_force_reanalyses_everything(store, photo_dir):
     library_id, _ = scan(store, photo_dir)
     _library_id, forced = scan(store, photo_dir, force=True)
     assert forced.analysed == forced.total
     assert forced.reused == 0
+
+
+def test_deleted_photo_leaves_review_and_stats_but_keeps_its_decision(
+        store, photo_dir):
+    """Brief #6: a rescan reconciles rows for files that are gone — marked
+    unavailable (human decision preserved), not lingering in review/stats."""
+    library_id, _ = scan(store, photo_dir)
+    gone = next(r for r in store.photos(library_id)
+                if r["filename"] == "IMG_0200.jpg")
+    store.set_user_decision(gone["id"], "pick", star=5)
+    (photo_dir / "IMG_0200.jpg").unlink()
+
+    _id, second = scan(store, photo_dir)
+    assert second.total == 5
+    assert "IMG_0200.jpg" not in {r["filename"] for r in store.photos(library_id)}
+    assert store.stats(library_id)["total"] == 5
+    row = store.photo_row(gone["id"])
+    assert row["missing"] == 1
+    assert row["user_decision"] == "pick" and row["star"] == 5
+
+
+def test_moved_photo_reconciles_old_path_and_discovers_new(store, photo_dir):
+    library_id, _ = scan(store, photo_dir)
+    (photo_dir / "IMG_0200.jpg").rename(photo_dir / "IMG_0201.jpg")
+    _id, second = scan(store, photo_dir)
+    names = {r["filename"] for r in store.photos(library_id)}
+    assert second.total == 6
+    assert "IMG_0201.jpg" in names and "IMG_0200.jpg" not in names
+    assert store.stats(library_id)["total"] == 6
+
+
+def test_newly_excluded_types_leave_and_return_with_decisions(store, photo_dir):
+    library_id, _ = scan(store, photo_dir)
+    target = store.photos(library_id)[0]
+    store.set_user_decision(target["id"], "pick", star=3)
+
+    _id, excluded = scan(store, photo_dir,
+                         CullingSettings(import_types=["tiff"]))
+    assert excluded.total == 0
+    assert store.photos(library_id) == []
+    assert store.stats(library_id)["total"] == 0
+
+    _id, back = scan(store, photo_dir)
+    assert back.total == 6
+    assert store.photo_row(target["id"])["user_decision"] == "pick"
+    assert store.photo_row(target["id"])["missing"] == 0
 
 
 def test_empty_folder_is_not_an_error(store, tmp_path):

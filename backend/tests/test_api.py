@@ -11,7 +11,7 @@ from culler.api import create_app
 @pytest.fixture
 def client(tmp_path):
     app = create_app(tmp_path / "data")
-    with TestClient(app) as test_client:
+    with TestClient(app, headers={"X-Cullr-Token": app.state.auth_token}) as test_client:
         yield test_client
 
 
@@ -539,7 +539,7 @@ def test_semantic_dedup_round_trips_with_the_library(tmp_path):
     root = tmp_path / "shoot"
     root.mkdir()
     app = create_app(tmp_path / "data")
-    with TestClient(app) as client:
+    with TestClient(app, headers={"X-Cullr-Token": app.state.auth_token}) as client:
         created = client.post("/api/libraries", json={
             "path": str(root),
             "settings": {"semantic_dedup": True, "embedding_threshold": 0.9},
@@ -589,3 +589,55 @@ def test_the_picker_lists_folders_before_files(client, tmp_path):
              client.get("/api/folders", params={"path": str(root)}).json()["entries"]]
     assert kinds[:1] == ["folder"]
     assert "folder" not in kinds[1:]
+
+
+# ------------------------------------------------------------------ auth ---
+
+def test_api_requires_the_per_launch_token(tmp_path):
+    """Brief #7: loopback + CORS is not authorization. A local process (or a
+    website) without the launch token gets nothing, filesystem included."""
+    app = create_app(tmp_path / "data")
+    with TestClient(app) as client:
+        assert client.get("/api/capabilities").status_code == 401
+        assert client.get("/api/libraries").status_code == 401
+        created = client.post("/api/folders",
+                              json={"parent": str(tmp_path), "name": "nope"})
+        assert created.status_code == 401
+        assert not (tmp_path / "nope").exists()
+        wrong = client.get("/api/capabilities",
+                           headers={"X-Cullr-Token": "not-the-token"})
+        assert wrong.status_code == 401
+        ok = client.get("/api/capabilities",
+                        headers={"X-Cullr-Token": app.state.auth_token})
+        assert ok.status_code == 200
+
+
+def test_api_rejects_foreign_host_and_origin(tmp_path):
+    """DNS-rebinding shape: a foreign Host (or Origin) is refused even with
+    the token, so a rebound name cannot drive the service."""
+    app = create_app(tmp_path / "data")
+    headers = {"X-Cullr-Token": app.state.auth_token}
+    with TestClient(app) as client:
+        rebound = client.get("/api/capabilities",
+                             headers={**headers, "Host": "evil.example.com"})
+        assert rebound.status_code == 403
+        foreign = client.get("/api/capabilities",
+                             headers={**headers,
+                                      "Origin": "https://evil.example.com"})
+        assert foreign.status_code == 403
+        local = client.get("/api/capabilities",
+                           headers={**headers, "Host": "127.0.0.1:8000",
+                                    "Origin": "http://127.0.0.1:5173"})
+        assert local.status_code == 200
+
+
+def test_token_query_bootstraps_a_cookie_for_the_ui(tmp_path):
+    """The desktop window loads /?token=… once; the cookie then carries the
+    UI's fetches and <img> previews, which cannot set headers."""
+    app = create_app(tmp_path / "data")
+    with TestClient(app) as client:
+        boot = client.get("/api/capabilities",
+                          params={"token": app.state.auth_token})
+        assert boot.status_code == 200
+        assert "cullr_token" in boot.headers.get("set-cookie", "")
+        assert client.get("/api/libraries").status_code == 200

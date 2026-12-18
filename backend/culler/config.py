@@ -342,7 +342,10 @@ class CullingSettings:
     # measured quality. None means the gates decide (the "auto target" mode).
     # Coverage still wins, so the achieved count can sit slightly above it.
     target_ratio: float | None = None
-    # Export: rewrite an existing <file>.xmp instead of leaving it alone.
+    # Export: update Rating/Label in an existing sidecar (merging, so edits
+    # and keywords survive) instead of leaving it alone. Default on is safe
+    # now that the write merges and is atomic (brief #3); off still means
+    # "my Lightroom ratings win".
     overwrite_xmp: bool = True
     # Export: the star/colour every outcome gets in the sidecar. Editable from
     # the dialog's Stars & Colors panel; the defaults are the old fixed pair.

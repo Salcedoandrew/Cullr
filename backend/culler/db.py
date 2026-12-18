@@ -79,6 +79,10 @@ CREATE TABLE IF NOT EXISTS photos (
     is_lead INTEGER DEFAULT 0,
     covered_person INTEGER,
     error TEXT,
+    -- 1 when the last scan did not discover this path (deleted, moved or
+    -- newly excluded). The row and its human decision are preserved; review,
+    -- stats and export filter it out until the file returns (brief #6).
+    missing INTEGER NOT NULL DEFAULT 0,
     analysis_version INTEGER DEFAULT 0,
     analyzed_at TEXT,
     UNIQUE(library_id, path)
@@ -98,7 +102,8 @@ CREATE TABLE IF NOT EXISTS faces (
     person_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_faces_photo ON faces(photo_id);
-CREATE INDEX IF NOT EXISTS idx_faces_person ON faces(person_id);
+-- idx_faces_person is created in _migrate, after person_id is guaranteed to
+-- exist: an older catalog's faces table has no such column yet (brief #4).
 
 CREATE TABLE IF NOT EXISTS persons (
     id INTEGER PRIMARY KEY,
@@ -176,6 +181,9 @@ class Store:
         photos = {row["name"] for row in conn.execute("PRAGMA table_info(photos)")}
         if "covered_person" not in photos:
             conn.execute("ALTER TABLE photos ADD COLUMN covered_person INTEGER")
+        if "missing" not in photos:
+            conn.execute(
+                "ALTER TABLE photos ADD COLUMN missing INTEGER NOT NULL DEFAULT 0")
         for column, kind in (("subject_sharpness", "REAL"), ("bg_separation", "REAL"),
                              ("bimodality", "REAL"), ("shadow_clipped", "INTEGER"),
                              ("highlight_clipped", "INTEGER"),
@@ -195,6 +203,9 @@ class Store:
                              ("error_sample", "TEXT")):
             if column not in jobs:
                 conn.execute(f"ALTER TABLE jobs ADD COLUMN {column} {kind}")
+        # Only now is faces.person_id guaranteed present on every catalog.
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_faces_person ON faces(person_id)")
 
     @contextmanager
     def connect(self):
@@ -240,7 +251,7 @@ class Store:
     def list_libraries(self) -> list[dict]:
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT l.*, (SELECT COUNT(*) FROM photos p WHERE p.library_id = l.id) "
+                "SELECT l.*, (SELECT COUNT(*) FROM photos p WHERE p.library_id = l.id AND p.missing = 0) "
                 "AS photo_count FROM libraries l ORDER BY l.id DESC"
             ).fetchall()
         return [dict(r) for r in rows]
@@ -329,7 +340,7 @@ class Store:
             ).fetchone()
             if row:
                 conn.execute(
-                    "UPDATE photos SET content_key = ?, size_bytes = ?, mtime = ?, filename = ? "
+                    "UPDATE photos SET content_key = ?, size_bytes = ?, mtime = ?, filename = ?, missing = 0 "
                     "WHERE id = ?",
                     (content_key, size_bytes, mtime, rel, row["id"]),
                 )
@@ -340,6 +351,30 @@ class Store:
                 (library_id, str(path), rel, size_bytes, mtime, content_key),
             )
             return int(cur.lastrowid)
+
+    def reconcile_photos(self, library_id: int,
+                         discovered_paths: Iterable[str]) -> int:
+        """Mark rows the latest discovery did not see as missing (brief #6).
+
+        Deleted, moved and newly excluded files leave review, stats and
+        export, but their rows — and the photographer's decisions on them —
+        are preserved, so a file that comes back returns with its pick/star.
+        Returns how many rows are now missing.
+        """
+        discovered = list(discovered_paths)
+        with self.connect() as conn:
+            conn.execute(
+                "UPDATE photos SET missing = 1 WHERE library_id = ?",
+                (library_id,))
+            conn.executemany(
+                "UPDATE photos SET missing = 0 WHERE library_id = ? AND path = ?",
+                [(library_id, path) for path in discovered],
+            )
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM photos "
+                "WHERE library_id = ? AND missing = 1", (library_id,),
+            ).fetchone()
+        return int(row["n"]) if row else 0
 
     def stored_analysis_for(self, photo_id: int) -> dict | None:
         with self.connect() as conn:
@@ -477,7 +512,7 @@ class Store:
             rows = conn.execute(
                 "SELECT f.id AS face_id, f.photo_id, f.person_id, f.area_ratio, "
                 "f.embedding FROM faces f JOIN photos p ON p.id = f.photo_id "
-                "WHERE p.library_id = ? AND f.person_id IS NOT NULL ORDER BY f.id",
+                "WHERE p.library_id = ? AND p.missing = 0 AND f.person_id IS NOT NULL ORDER BY f.id",
                 (library_id,),
             ).fetchall()
         return [dict(r) for r in rows]
@@ -650,7 +685,7 @@ class Store:
     def photos(self, library_id: int, filter_key: str = "all",
                group_id: int | None = None, sort: str = "group",
                person_id: int | None = None) -> list[dict]:
-        where = ["p.library_id = ?"]
+        where = ["p.library_id = ?", "p.missing = 0"]
         params: list[Any] = [library_id]
         if person_id is not None:
             where.append("EXISTS (SELECT 1 FROM faces f WHERE f.photo_id = p.id "
@@ -716,7 +751,7 @@ class Store:
                 "SELECT f.id AS face_id, f.photo_id, f.area_ratio, f.sharpness, "
                 "f.eyes_open, f.embedding, p.captured_at "
                 "FROM faces f JOIN photos p ON p.id = f.photo_id "
-                "WHERE p.library_id = ? AND f.embedding IS NOT NULL "
+                "WHERE p.library_id = ? AND p.missing = 0 AND f.embedding IS NOT NULL "
                 "ORDER BY f.id", (library_id,)
             ).fetchall()
         return [dict(r) for r in rows]
@@ -735,13 +770,13 @@ class Store:
                 # and judged, one with an error never got judged, and only the
                 # second kind means something is wrong with the setup.
                 "SUM(CASE WHEN error IS NOT NULL THEN 1 ELSE 0 END) AS errors "
-                "FROM photos WHERE library_id = ? GROUP BY v", (library_id,)
+                "FROM photos WHERE library_id = ? AND missing = 0 GROUP BY v", (library_id,)
             ).fetchall()
             groups = conn.execute(
                 "SELECT COUNT(*) AS n FROM groups WHERE library_id = ?", (library_id,)
             ).fetchone()
             total = conn.execute(
-                "SELECT COUNT(*) AS n FROM photos WHERE library_id = ?", (library_id,)
+                "SELECT COUNT(*) AS n FROM photos WHERE library_id = ? AND missing = 0", (library_id,)
             ).fetchone()
             people = conn.execute(
                 "SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN covered = 0 AND "
@@ -810,5 +845,6 @@ def serialize_photo(row: dict, faces: list[dict] | None = None) -> dict:
         "blink": bool((row.get("worst_eyes_open") or 10) <= 4.0
                       and (row.get("face_count") or 0) > 0),
         "error": row.get("error"),
+        "missing": bool(row.get("missing")),
         "faces": faces or [],
     }

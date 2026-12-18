@@ -14,16 +14,22 @@ blurry, closed eyes, duplicates, everything else), which the dialog's Stars &
 Colors panel edits; ``_rating`` reads it and falls back to the default pair, so
 an untouched shoot writes exactly what it always did.
 
-The sidecar path is ``<filename>.xmp``, which is what Lightroom Classic and
-Capture One expect for RAW files. For JPEG/TIFF, an external sidecar is only
-read when the application is configured to use one, so ``mode="sidecar_all"``
-is offered explicitly.
+The sidecar path for a RAW file is ``<stem>.xmp`` (``IMG_0001.xmp`` beside
+``IMG_0001.CR3``), which is the name Lightroom Classic reads. Other formats
+keep ``<filename>.xmp``; for JPEG/TIFF an external sidecar is only read when
+the application is configured to use one, so ``mode="sidecar_all"`` is
+offered explicitly. Two RAW files sharing a stem (``IMG.CR3`` + ``IMG.NEF``)
+map to the one Lightroom sidecar: the first decision wins, a differing second
+decision is reported as an error instead of silently clobbering it.
 """
 
 from __future__ import annotations
 
 import csv
+import os
 import shutil
+import tempfile
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -87,6 +93,83 @@ def _rating(row: dict, scheme: dict | None = None) -> tuple[int, str]:
     return int(entry["stars"]), entry["color"]
 
 
+# Namespaces Lightroom writes, registered so a merge re-serialises them with
+# their usual prefixes instead of ns0/ns1 (semantically equal, but a sidecar
+# a photographer opens should still look like a Lightroom sidecar).
+for _prefix, _uri in (
+    ("x", "adobe:ns:meta/"),
+    ("rdf", "http://www.w3.org/1999/02/22-rdf-syntax-ns#"),
+    ("xmp", "http://ns.adobe.com/xap/1.0/"),
+    ("xmpMM", "http://ns.adobe.com/xap/1.0/mm/"),
+    ("dc", "http://purl.org/dc/elements/1.1/"),
+    ("photoshop", "http://ns.adobe.com/photoshop/1.0/"),
+    ("crs", "http://ns.adobe.com/camera-raw-settings/1.0/"),
+    ("tiff", "http://ns.adobe.com/tiff/1.0/"),
+    ("exif", "http://ns.adobe.com/exif/1.0/"),
+    ("aux", "http://ns.adobe.com/exif/1.0/aux/"),
+    ("lr", "http://ns.adobe.com/lightroom/1.0/"),
+    ("Iptc4xmpCore", "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/"),
+):
+    ET.register_namespace(_prefix, _uri)
+
+_RDF = "{http://www.w3.org/1999/02/22-rdf-syntax-ns#}"
+_XMP = "{http://ns.adobe.com/xap/1.0/}"
+
+
+def _merged_xmp(existing: str, rating: int, label: str) -> str:
+    """Existing XMP with only Rating/Label replaced (brief #3).
+
+    Edits, keywords and everything else Lightroom stored survive. Raises
+    ValueError when the document cannot be understood — the caller then
+    leaves the file exactly as found rather than destroying it.
+    """
+    try:
+        root = ET.fromstring(existing.encode("utf-8"))
+    except ET.ParseError as exc:
+        raise ValueError(f"existing sidecar is not parseable XMP ({exc})") from exc
+    descriptions = list(root.iter(f"{_RDF}Description"))
+    if not descriptions:
+        raise ValueError("existing sidecar has no rdf:Description to merge into")
+    target = next(
+        (d for d in descriptions if d.get(f"{_RDF}about") in ("", None)),
+        descriptions[0],
+    )
+    target.set(f"{_XMP}Rating", str(rating))
+    target.set(f"{_XMP}Label", label)
+    for tag, value in (("Rating", str(rating)), ("Label", label)):
+        element = target.find(f"{_XMP}{tag}")
+        if element is not None:
+            element.text = value
+    body = ET.tostring(root, encoding="unicode")
+    return ('<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>\n'
+            f"{body}\n"
+            '<?xpacket end="w"?>\n')
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write via a same-folder temp file + rename, so an interruption can
+    never leave a half-written sidecar in place of the original."""
+    handle, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def sidecar_path(path: Path) -> Path:
+    """Where a frame's sidecar lives. RAW uses Lightroom's stem convention."""
+    if path.suffix.lower() in RAW_EXTENSIONS:
+        return path.with_suffix(".xmp")
+    return path.with_suffix(path.suffix + ".xmp")
+
+
 def write_sidecars(store: Store, library_id: int, only_raw: bool = True,
                    include_rejects: bool = True, overwrite: bool = True,
                    scheme: dict | None = None) -> ExportResult:
@@ -94,9 +177,13 @@ def write_sidecars(store: Store, library_id: int, only_raw: bool = True,
 
     ``overwrite=False`` leaves an existing sidecar alone: a photographer who has
     already rated frames in Lightroom should not have those ratings replaced by
-    the cull's opinion just because they exported twice.
+    the cull's opinion just because they exported twice. With overwrite on
+    (the default), only Rating/Label are merged into the existing document —
+    edits and keywords survive — and the write is atomic. A sidecar Cullr
+    cannot parse is left untouched and reported, never replaced.
     """
     result = ExportResult()
+    claimed: dict[Path, tuple[int, str, str]] = {}
     for row in store.photos(library_id, "all", sort="name"):
         path = Path(row["path"])
         if row.get("error") and row.get("quality") is None:
@@ -110,19 +197,60 @@ def write_sidecars(store: Store, library_id: int, only_raw: bool = True,
             result.skipped += 1
             continue
         rating, label = _rating(row, scheme)
-        sidecar = path.with_suffix(path.suffix + ".xmp")
+        sidecar = sidecar_path(path)
+        prior = claimed.get(sidecar)
+        if prior is not None:
+            # Same-stem RAW pair sharing one Lightroom sidecar (brief #2).
+            result.skipped += 1
+            if prior[:2] != (rating, label):
+                result.errors.append(
+                    f"{sidecar.name}: {path.name} and {prior[2]} share this "
+                    f"sidecar but have different ratings; kept {prior[2]}'s")
+            continue
+        claimed[sidecar] = (rating, label, path.name)
         if not overwrite and sidecar.exists():
             result.skipped += 1
             continue
         try:
-            sidecar.write_text(
-                XMP_TEMPLATE.format(rating=rating, label=escape(label)),
-                encoding="utf-8",
-            )
+            if sidecar.exists():
+                text = _merged_xmp(
+                    sidecar.read_text(encoding="utf-8-sig"), rating, label)
+            else:
+                text = XMP_TEMPLATE.format(rating=rating, label=escape(label))
+            _atomic_write_text(sidecar, text)
             result.written += 1
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
+            result.skipped += 1
             result.errors.append(f"{sidecar.name}: {exc}")
     return result
+
+
+def _copy_exclusive(src: Path, target: Path, photo_id: int) -> Path:
+    """Copy to the first free name, reserving it exclusively (brief #5).
+
+    Names tried: ``IMG.jpg``, ``IMG_<id>.jpg``, ``IMG_<id>_2.jpg``, … The
+    reservation is the create itself (O_EXCL), so a pre-existing fallback —
+    or a file appearing mid-export — is never overwritten. A failed copy
+    removes its own partial file and nothing else.
+    """
+    candidates = [target / src.name,
+                  target / f"{src.stem}_{photo_id}{src.suffix}"]
+    candidates += [target / f"{src.stem}_{photo_id}_{n}{src.suffix}"
+                   for n in range(2, 1000)]
+    for out in candidates:
+        try:
+            handle = os.open(out, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+        except FileExistsError:
+            continue
+        try:
+            with os.fdopen(handle, "wb") as dst, src.open("rb") as source:
+                shutil.copyfileobj(source, dst)
+            shutil.copystat(src, out)
+        except BaseException:
+            out.unlink(missing_ok=True)
+            raise
+        return out
+    raise OSError(f"no free destination name for {src.name} in {target}")
 
 
 def copy_keepers(store: Store, library_id: int, dest: str) -> ExportResult:
@@ -136,11 +264,8 @@ def copy_keepers(store: Store, library_id: int, dest: str) -> ExportResult:
         if not src.exists():
             result.errors.append(f"missing: {src}")
             continue
-        out = target / src.name
-        if out.exists():
-            out = target / f"{src.stem}_{row['id']}{src.suffix}"
         try:
-            shutil.copy2(src, out)
+            _copy_exclusive(src, target, int(row["id"]))
             result.copied += 1
         except OSError as exc:
             result.errors.append(f"{src.name}: {exc}")

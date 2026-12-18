@@ -24,7 +24,7 @@ from tests.conftest import make_scene, save_jpeg
 @pytest.fixture
 def client(tmp_path):
     app = create_app(tmp_path / "data")
-    with TestClient(app) as test_client:
+    with TestClient(app, headers={"X-Cullr-Token": app.state.auth_token}) as test_client:
         yield test_client
 
 

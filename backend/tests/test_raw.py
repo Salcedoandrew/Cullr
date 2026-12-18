@@ -70,7 +70,8 @@ NEEDS_RAWPY = pytest.mark.skipif(
 
 @pytest.fixture
 def client(tmp_path):
-    with TestClient(create_app(tmp_path / "data")) as test_client:
+    app = create_app(tmp_path / "data")
+    with TestClient(app, headers={"X-Cullr-Token": app.state.auth_token}) as test_client:
         yield test_client
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import secrets
 import shutil
 import sys
 import urllib.request
@@ -141,7 +142,11 @@ def cmd_serve(args) -> int:
     from .api import create_app
 
     data_dir = Path(args.data_dir).expanduser() if args.data_dir else default_data_dir()
-    app = create_app(data_dir)
+    # Per-launch token (brief #7): printed once for the operator's browser,
+    # never stored. The service is loopback-only by design.
+    token = secrets.token_urlsafe(32)
+    app = create_app(data_dir, auth_token=token)
+    print(f"Cullr: open http://{args.host}:{args.port}/?token={token}")
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
     return 0
 

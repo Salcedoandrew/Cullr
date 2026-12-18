@@ -78,9 +78,8 @@ def test_extension_filter_admits_only_checked_types(store, mixed_shoot, tmp_path
     assert result.total == 4  # 2 top JPEGs + nested JPEG + PNG; TIFF excluded
     assert "IMG_0004.tif" not in _filenames(store, _id)
 
-    # A fresh library for the TIFF-only scan: a scan never removes rows for
-    # files it no longer discovers, so reusing this library would keep the
-    # JPEG rows from the first scan.
+    # A fresh library for the TIFF-only scan, so the two filters are judged
+    # independently (reusing it would reconcile the JPEG rows to missing).
     import shutil
 
     second_shoot = tmp_path / "shoot2"
@@ -167,6 +166,59 @@ def test_ingest_backup_copies_alongside(store, mixed_shoot, tmp_path):
     assert (backup / "sub" / "IMG_0003.jpg").is_file()
 
 
+def test_ingest_recopies_a_same_size_change_within_one_second(tmp_path):
+    """Brief #8: reuse compared size + whole-second mtime, so a same-size
+    edit inside one second was silently kept stale in the working copy."""
+    import os
+
+    from culler.pipeline import ingest_copy
+
+    source = tmp_path / "card"
+    dest = tmp_path / "working"
+    source.mkdir()
+    photo = source / "IMG_0001.jpg"
+    photo.write_bytes(b"A" * 1000)
+    os.utime(photo, (1_700_000_000, 1_700_000_000))
+    copied, _reused = ingest_copy(source, dest, recursive=True,
+                                  extensions={".jpg"})
+    assert copied == 1
+
+    photo.write_bytes(b"B" * 1000)
+    os.utime(photo, (1_700_000_000.5, 1_700_000_000.5))
+    copied, reused = ingest_copy(source, dest, recursive=True,
+                                 extensions={".jpg"})
+    assert (copied, reused) == (1, 0)
+    assert (dest / "IMG_0001.jpg").read_bytes() == b"B" * 1000
+
+    # Unchanged again: exact nanosecond mtime + size reuses, no recopy.
+    copied, reused = ingest_copy(source, dest, recursive=True,
+                                 extensions={".jpg"})
+    assert (copied, reused) == (0, 1)
+
+
+def test_interrupted_ingest_replacement_keeps_the_old_copy(tmp_path, monkeypatch):
+    """Brief #8: replacement is temp-copy + verify + atomic rename, so an
+    interruption never leaves a partial file where the good copy was."""
+    import culler.pipeline as pipeline_mod
+    from culler.pipeline import ingest_copy
+
+    source = tmp_path / "card"
+    dest = tmp_path / "working"
+    source.mkdir()
+    dest.mkdir()
+    (source / "IMG_0001.jpg").write_bytes(b"new" * 500)
+    (dest / "IMG_0001.jpg").write_bytes(b"old" * 500)
+
+    def boom(*_args, **_kwargs):
+        raise OSError("simulated interruption")
+
+    monkeypatch.setattr(pipeline_mod.os, "replace", boom)
+    with pytest.raises(ValueError, match="cannot copy"):
+        ingest_copy(source, dest, recursive=True, extensions={".jpg"})
+    assert (dest / "IMG_0001.jpg").read_bytes() == b"old" * 500
+    assert [p.name for p in dest.iterdir()] == ["IMG_0001.jpg"]
+
+
 def test_ingest_rejects_a_backup_inside_the_source(store, mixed_shoot, tmp_path):
     inside = mixed_shoot / "backup"
     inside.mkdir()
@@ -188,7 +240,7 @@ def test_ingest_rejects_a_missing_backup_folder(store, mixed_shoot, tmp_path):
 @pytest.fixture
 def client(tmp_path):
     app = create_app(tmp_path / "data")
-    with TestClient(app) as test_client:
+    with TestClient(app, headers={"X-Cullr-Token": app.state.auth_token}) as test_client:
         yield test_client
 
 

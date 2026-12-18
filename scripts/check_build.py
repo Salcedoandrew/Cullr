@@ -74,11 +74,23 @@ class Service:
         self.base = base
         self.log = log
 
+    def _token(self) -> str:
+        """The per-launch token from the app's ready line in its log."""
+        try:
+            text = self.log.read_text(errors="replace")
+        except OSError:
+            return ""
+        for line in text.splitlines():
+            if line.startswith("ready ") and "token=" in line:
+                return line.rsplit("token=", 1)[1].strip()
+        return ""
+
     def raw(self, method: str, path: str, body: dict | None = None) -> bytes:
         data = json.dumps(body).encode() if body is not None else None
         request = urllib.request.Request(
             self.base + path, data=data, method=method,
-            headers={"Content-Type": "application/json"})
+            headers={"Content-Type": "application/json",
+                     "X-Cullr-Token": self._token()})
         with urllib.request.urlopen(request, timeout=30) as response:
             return response.read()
 

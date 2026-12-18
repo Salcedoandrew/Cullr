@@ -3,10 +3,47 @@ import type {
   Person, Photo, PhotoResponse, SemanticStatus, Settings, Stats, UpdateStatus,
 } from "./types";
 
+/**
+ * Per-launch capability token (brief #7). The desktop window / `culler
+ * serve` prints a URL carrying ?token=…; we stash it for the session, strip
+ * it from the address bar, and present it on every API call. Same-origin
+ * loads also get the server's cookie, but the Vite dev proxy is a different
+ * origin, so the header is what carries development.
+ */
+function launchToken(): string | null {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const fromUrl = params.get("token");
+    if (fromUrl) {
+      window.sessionStorage.setItem("cullr_token", fromUrl);
+      params.delete("token");
+      const query = params.toString();
+      window.history.replaceState(
+        null, "", window.location.pathname + (query ? `?${query}` : ""));
+      return fromUrl;
+    }
+    return window.sessionStorage.getItem("cullr_token");
+  } catch {
+    return null;
+  }
+}
+
+const TOKEN = typeof window === "undefined" ? null : launchToken();
+
+function withToken(path: string): string {
+  if (!TOKEN) return path;
+  return path + (path.includes("?") ? "&" : "?") +
+    `token=${encodeURIComponent(TOKEN)}`;
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
     ...init,
-    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
+    headers: {
+      "Content-Type": "application/json",
+      ...(TOKEN ? { "X-Cullr-Token": TOKEN } : {}),
+      ...(init?.headers ?? {}),
+    },
   });
   if (!response.ok) {
     let detail = response.statusText;
@@ -130,15 +167,15 @@ export const api = {
 };
 
 export const thumbUrl = (photo: Photo): string =>
-  `/api/photos/${photo.id}/image?size=thumb`;
+  withToken(`/api/photos/${photo.id}/image?size=thumb`);
 export const previewUrl = (photo: Photo): string =>
-  `/api/photos/${photo.id}/image?size=preview`;
+  withToken(`/api/photos/${photo.id}/image?size=preview`);
 export const faceUrl = (photoId: number, faceId: number): string =>
-  `/api/photos/${photoId}/face/${faceId}`;
+  withToken(`/api/photos/${photoId}/face/${faceId}`);
 
 /** Tile for one image in the folder picker (decoded and cached on demand). */
 export const folderPreviewUrl = (path: string, size = 256): string =>
-  `/api/folders/preview?size=${size}&path=${encodeURIComponent(path)}`;
+  withToken(`/api/folders/preview?size=${size}&path=${encodeURIComponent(path)}`);
 
 export function personLabel(people: Person[], personId: number | null): string | null {
   if (personId === null) return null;

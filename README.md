@@ -71,7 +71,10 @@ port that closes with the window.
   before culling, with an optional second copy to a backup folder you choose,
   so the card can be reformatted while you review. Originals are never
   modified, and a rescan reuses the same working copy — even if the source
-  folder is gone.
+  folder is gone. Each copy is written to a temporary file, SHA-256-verified
+  against the source, then atomically renamed into place, so an interruption
+  never leaves a partial photo where a good copy was; a rescan reuses a copy
+  only when size and nanosecond modification time both match.
 * **Finder-style folder picker** — places sidebar (recents, favourites, network
   shares, volumes), an icon or list browser with real thumbnails, item counts
   and image dimensions, a breadcrumb menu, search, and **New Folder** — a name
@@ -158,7 +161,8 @@ port that closes with the window.
   Blurred, Closed Eyes, Duplicates and Unrated their own star and colour, each
   row previewing the colour and star its sidecar will carry, with *Restore
   defaults*. A star picked by hand still wins. *Overwrite ratings in XMP
-  files* decides whether an existing sidecar is replaced or left exactly as the
+  files* decides whether the rating/label in an existing sidecar is updated
+  (edits and keywords in it are preserved either way) or left exactly as the
   photographer rated it.
 
 ### People and the coverage guarantee
@@ -208,7 +212,8 @@ port that closes with the window.
   and **New Folder** — a name prompt, like Finder's, naming the folder it will
   live in; styled with the system's materials rather than the app's palette.
 * **Lightroom Classic** — writes XMP sidecars with `xmp:Rating`/`xmp:Label` next
-  to every frame, so Lightroom Classic picks the ratings and labels up on import,
+  to every frame (`IMG_0001.xmp` beside `IMG_0001.CR3`, Lightroom's naming), so
+  Lightroom Classic picks the ratings and labels up on import,
   or on Metadata → Read Metadata from Files for photos already imported. It
   does not write Lightroom's catalog file itself. XMP sidecars and a CSV report
   remain available from the headless CLI.
@@ -285,8 +290,9 @@ cd frontend && npm install && npm run build && cd ..
 .venv/bin/python -m culler.cli serve --port 8000
 ```
 
-Open <http://127.0.0.1:8000> and drop a shoot folder onto the import screen —
-or paste a path and press **Import**.
+Open the URL `serve` prints (it carries a per-launch token — the local API
+requires it, so other processes and websites cannot drive it) and drop a
+shoot folder onto the import screen — or paste a path and press **Import**.
 
 Without the `[faces]` extra everything still works except closed-eye detection:
 the UI says so and the rest of the pipeline (blur, exposure, duplicates, groups)
@@ -295,8 +301,9 @@ is unchanged.
 ### Front-end development
 
 ```bash
-.venv/bin/python -m culler.cli serve --port 8000     # terminal 1
+.venv/bin/python -m culler.cli serve --port 8000     # terminal 1 (prints a token URL)
 cd frontend && npm run dev                           # terminal 2 → :5173 (proxied)
+# open http://127.0.0.1:5173/?token=<token from terminal 1> once
 ```
 
 ### The Mac app from source
