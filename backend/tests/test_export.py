@@ -62,9 +62,11 @@ def test_sidecars_can_leave_existing_files_alone(library):
     assert result.skipped >= 1
     assert sidecar.read_text(encoding="utf-8") == "hand-rated in Lightroom"
 
-    # The default still replaces it, which is what an export is expected to do.
-    write_sidecars(store, library_id, only_raw=False)
-    assert "xmp:Rating" in sidecar.read_text(encoding="utf-8")
+    # Even overwriting must not destroy a sidecar Cullr cannot parse: it is
+    # left exactly as found and the failure is reported (brief #3).
+    result = write_sidecars(store, library_id, only_raw=False)
+    assert sidecar.read_text(encoding="utf-8") == "hand-rated in Lightroom"
+    assert any(sidecar.name in error for error in result.errors)
 
 
 def test_star_overrides_rating(library):
@@ -179,6 +181,60 @@ def test_same_stem_raw_files_do_not_clobber_one_sidecar(tmp_path):
     assert result.skipped == 1
     assert result.errors and "IMG_0001.xmp" in result.errors[0]
     assert 'xmp:Rating="1"' in (folder / "IMG_0001.xmp").read_text()
+
+
+LIGHTROOM_XMP = """<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="Adobe XMP Core 7.0">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+    xmlns:dc="http://purl.org/dc/elements/1.1/"
+    xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+    xmp:Rating="5" xmp:Label="Blue" crs:Exposure2012="+0.75">
+   <dc:subject><rdf:Bag><rdf:li>ceremony</rdf:li><rdf:li>family</rdf:li></rdf:Bag></dc:subject>
+   <xmp:Rating>5</xmp:Rating>
+   <xmp:Label>Blue</xmp:Label>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>
+"""
+
+
+def test_overwrite_merges_rating_and_preserves_other_metadata(library):
+    """Brief #3: only rating/label change; edits and keywords survive."""
+    store, library_id, folder = library
+    keeper = next(r for r in store.photos(library_id) if r["verdict"] == "keep")
+    sidecar = folder / f"{keeper['filename']}.xmp"
+    sidecar.write_text(LIGHTROOM_XMP, encoding="utf-8")
+
+    result = write_sidecars(store, library_id, only_raw=False)
+    assert result.errors == []
+    text = sidecar.read_text(encoding="utf-8")
+    assert 'xmp:Rating="1"' in text and "<xmp:Rating>1</xmp:Rating>" in text
+    assert 'xmp:Label="Green"' in text
+    assert "ceremony" in text and "family" in text
+    assert 'Exposure2012="+0.75"' in text
+
+
+def test_interrupted_sidecar_write_leaves_the_original_intact(library, monkeypatch):
+    """Brief #3: the write is atomic — a failure at replace time cannot leave
+    a half-written sidecar where Lightroom's metadata used to be."""
+    import culler.export as export_mod
+
+    store, library_id, folder = library
+    keeper = next(r for r in store.photos(library_id) if r["verdict"] == "keep")
+    sidecar = folder / f"{keeper['filename']}.xmp"
+    sidecar.write_text(LIGHTROOM_XMP, encoding="utf-8")
+
+    def boom(*_args, **_kwargs):
+        raise OSError("simulated interruption")
+
+    monkeypatch.setattr(export_mod.os, "replace", boom)
+    result = write_sidecars(store, library_id, only_raw=False)
+    assert sidecar.read_text(encoding="utf-8") == LIGHTROOM_XMP
+    assert any(sidecar.name in error for error in result.errors)
+    assert not list(folder.glob("*.tmp*")), "temp file must be cleaned up"
 
 
 def test_the_untouched_scheme_is_the_old_hardcoded_pair():

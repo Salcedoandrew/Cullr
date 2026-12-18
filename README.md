@@ -158,7 +158,8 @@ port that closes with the window.
   Blurred, Closed Eyes, Duplicates and Unrated their own star and colour, each
   row previewing the colour and star its sidecar will carry, with *Restore
   defaults*. A star picked by hand still wins. *Overwrite ratings in XMP
-  files* decides whether an existing sidecar is replaced or left exactly as the
+  files* decides whether the rating/label in an existing sidecar is updated
+  (edits and keywords in it are preserved either way) or left exactly as the
   photographer rated it.
 
 ### People and the coverage guarantee
