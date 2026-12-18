@@ -7,7 +7,6 @@ import hashlib
 import ipaddress
 import json
 import secrets
-import shutil
 import sys
 import urllib.request
 from pathlib import Path
@@ -47,8 +46,18 @@ def cmd_fetch_model(args) -> int:
         target.unlink()
     print(f"downloading {MODEL_URL}")
     tmp = target.with_suffix(".download")
+    # ~3.7 MB pinned bundle; cap the transfer so a bad endpoint cannot fill
+    # the disk before the checksum gets to reject it.
+    done = 0
     with urllib.request.urlopen(MODEL_URL, timeout=120) as response, tmp.open("wb") as fh:
-        shutil.copyfileobj(response, fh)
+        while chunk := response.read(1 << 20):
+            done += len(chunk)
+            if done > 64 << 20:
+                tmp.unlink(missing_ok=True)
+                print("model download is implausibly large; refusing it",
+                      file=sys.stderr)
+                return 1
+            fh.write(chunk)
     digest = hashlib.sha256(tmp.read_bytes()).hexdigest()
     if digest != MODEL_SHA256:
         tmp.unlink(missing_ok=True)

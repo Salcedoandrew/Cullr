@@ -199,3 +199,32 @@ def test_update_redirects_stay_on_https_release_hosts():
         None, 302, "Found", {},
         "https://release-assets.githubusercontent.com/x.dmg")
     assert allowed.full_url == "https://release-assets.githubusercontent.com/x.dmg"
+
+
+def test_scene_model_download_is_size_capped(tmp_path, monkeypatch):
+    """Hash-pinned already; the cap stops a runaway endpoint filling the
+    disk before the checksum can reject the file."""
+    import io
+
+    import pytest
+
+    from culler.metrics import scene
+
+    class FakeResponse(io.BytesIO):
+        headers: dict = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(scene, "MAX_MODEL_BYTES", 1024)
+    monkeypatch.setattr(
+        scene.urllib.request, "urlopen",
+        lambda *a, **k: FakeResponse(b"x" * 4096))
+    target = tmp_path / "model.onnx"
+    with pytest.raises(ValueError, match="implausibly large"):
+        scene.download_model(target)
+    assert not target.exists()
+    assert not target.with_suffix(".download").exists()
