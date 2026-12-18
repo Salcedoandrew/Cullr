@@ -624,9 +624,15 @@ def run_scan(
             key = content_key(path)
         except OSError:
             continue
+        # The previous key must be read before upsert_photo overwrites it:
+        # comparing against the row afterwards always matches, so a replaced
+        # frame would keep the old scores, faces and verdict (brief #1).
+        previous = stored_by_path.get(str(path))
         photo_id = store.upsert_photo(library_id, path, key, st.st_size, st.st_mtime)
         row = store.stored_analysis_for(photo_id)
-        reuse = (not force and row is not None and row["content_key"] == key
+        reuse = (not force and previous is not None
+                 and previous["content_key"] == key
+                 and row is not None
                  and row["analysis_version"] == ANALYSIS_VERSION
                  and row["error"] is None and row["sharpness"] is not None)
         if reuse:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ from culler.metrics.faces import FaceMetrics
 from culler.metrics.technical import TechnicalMetrics
 from culler.imaging import ImageMeta
 from culler.pipeline import AnalysedPhoto, plan, run_scan
+from tests.conftest import blur, make_scene, save_jpeg
 
 
 @pytest.fixture
@@ -66,6 +68,29 @@ def test_rescan_reuses_analysis_and_keeps_human_decisions(store, photo_dir):
     again = store.photo_row(target["id"])
     assert again["user_decision"] == "pick"
     assert again["star"] == 5
+
+
+def test_a_changed_photo_is_reanalysed_on_rescan(store, photo_dir):
+    """Brief #1: upsert must not overwrite the stored content key before the
+    reuse check compares it, or a replaced frame keeps its old scores."""
+    library_id, _first = scan(store, photo_dir)
+    before = next(r for r in store.photos(library_id)
+                  if r["filename"] == "IMG_0200.jpg")
+    store.set_user_decision(before["id"], "pick", star=4)
+
+    target = photo_dir / "IMG_0200.jpg"
+    save_jpeg(target, blur(make_scene(13), 8.0), "2024:05:01 11:00:00")
+    stat = target.stat()
+    os.utime(target, (stat.st_atime + 10, stat.st_mtime + 10))
+
+    _id, second = scan(store, photo_dir)
+    assert second.analysed == 1
+    assert second.reused == second.total - 1
+    after = store.photo_row(before["id"])
+    assert after["sharpness"] < before["sharpness"]
+    # The human decision is about the frame, not the bytes: it survives.
+    assert after["user_decision"] == "pick"
+    assert after["star"] == 4
 
 
 def test_force_reanalyses_everything(store, photo_dir):
