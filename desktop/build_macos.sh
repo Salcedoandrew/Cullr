@@ -11,7 +11,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 APP_NAME="Cullr"
-VERSION="${CULLR_VERSION:-0.15.2}"
+VERSION="${CULLR_VERSION:-0.15.3}"
 PYTHON="${PYTHON:-$ROOT/.venv/bin/python}"
 ARCH="$(uname -m)"
 DMG="$ROOT/dist/${APP_NAME}-${VERSION}-${ARCH}.dmg"
@@ -111,7 +111,7 @@ for RAW_FIXTURE in "${RAW_FIXTURES[@]}"; do
     exit 1
   fi
   RAW_TILE="$(mktemp)"
-  curl -fsS -G --data-urlencode "path=$RAW_FIXTURE" -o "$RAW_TILE" \
+  curl -fsS -H "X-Cullr-Token: $TOKEN" -G --data-urlencode "path=$RAW_FIXTURE" -o "$RAW_TILE" \
     "$BASE/api/folders/preview?size=256"
   if [ "$(xxd -p -l 2 "$RAW_TILE")" != "ffd8" ]; then
     echo "the bundle could not decode $(basename "$RAW_FIXTURE") (no JPEG preview rendered)" >&2
@@ -127,15 +127,15 @@ done
 # job, and nothing in the Unreadable filter.
 SHOOT="$(mktemp -d)"
 cp "$ROOT/backend/tests/fixtures/canon_eos_rp.cr3" "$SHOOT/"
-LIBRARY="$(curl -fsS -X POST -H 'Content-Type: application/json' \
+LIBRARY="$(curl -fsS -X POST -H "X-Cullr-Token: $TOKEN" -H 'Content-Type: application/json' \
   --data "{\"path\":\"$SHOOT\"}" "$BASE/api/libraries")"
 LIBRARY_ID="$(printf '%s' "$LIBRARY" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')"
 [ -n "$LIBRARY_ID" ] || { echo "the bundle would not open a library: $LIBRARY" >&2; exit 1; }
-curl -fsS -X POST -H 'Content-Type: application/json' -d '{"force":true}' \
+curl -fsS -X POST -H "X-Cullr-Token: $TOKEN" -H 'Content-Type: application/json' -d '{"force":true}' \
   "$BASE/api/libraries/$LIBRARY_ID/scan" >/dev/null
 JOB=""
 for _ in $(seq 1 240); do
-  JOB="$(curl -fsS "$BASE/api/libraries/$LIBRARY_ID/job")"
+  JOB="$(curl -fsS -H "X-Cullr-Token: $TOKEN" "$BASE/api/libraries/$LIBRARY_ID/job")"
   case "$JOB" in
     *'"status":"running"'*) sleep 0.5 ;;
     *) break ;;
@@ -145,14 +145,14 @@ case "$JOB" in
   *'"status":"done"'*) ;;
   *) echo "the bundled cull of a CR3 did not finish cleanly: $JOB" >&2; exit 1 ;;
 esac
-UNREADABLE="$(curl -fsS "$BASE/api/libraries/$LIBRARY_ID/photos?filter=errors")"
+UNREADABLE="$(curl -fsS -H "X-Cullr-Token: $TOKEN" "$BASE/api/libraries/$LIBRARY_ID/photos?filter=errors")"
 case "$UNREADABLE" in
   *'"total":0'*) echo "raw decoding: the bundle culled a CR3 frame instead of calling it unreadable" ;;
   *) echo "the bundle reported a CR3 as unreadable: $UNREADABLE" >&2; exit 1 ;;
 esac
 rm -rf "$SHOOT"
 curl -fsS -o /dev/null "$BASE/" && echo "UI: served from the bundle"
-curl -fsS -o /dev/null "$BASE/api/libraries" && echo "API: responding"
+curl -fsS -H "X-Cullr-Token: $TOKEN" -o /dev/null "$BASE/api/libraries" && echo "API: responding"
 cleanup
 trap - EXIT
 sleep 1
