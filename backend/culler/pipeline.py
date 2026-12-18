@@ -608,7 +608,14 @@ def run_scan(
     files = iter_images(effective_root, recursive=settings.recursive,
                         extensions=settings.import_extensions())
     result.total = len(files)
+    # Reconcile before anything else reads the catalog: rows for deleted,
+    # moved or newly excluded files are marked missing (decisions preserved)
+    # so review, stats and export stop showing them (brief #6).
+    store.reconcile_photos(library_id, [str(path) for path in files])
     if not files:
+        store.replace_groups(library_id, [])
+        store.replace_persons(library_id, [])
+        store.update_library_settings(library_id, settings.to_dict())
         progress("done", 0, 0, "No images found")
         return result
 

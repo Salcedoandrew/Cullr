@@ -78,9 +78,8 @@ def test_extension_filter_admits_only_checked_types(store, mixed_shoot, tmp_path
     assert result.total == 4  # 2 top JPEGs + nested JPEG + PNG; TIFF excluded
     assert "IMG_0004.tif" not in _filenames(store, _id)
 
-    # A fresh library for the TIFF-only scan: a scan never removes rows for
-    # files it no longer discovers, so reusing this library would keep the
-    # JPEG rows from the first scan.
+    # A fresh library for the TIFF-only scan, so the two filters are judged
+    # independently (reusing it would reconcile the JPEG rows to missing).
     import shutil
 
     second_shoot = tmp_path / "shoot2"

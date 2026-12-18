@@ -58,6 +58,8 @@ export interface Photo {
   eyes_open: number | null;
   blink: boolean;
   error: string | null;
+  /** True when the last scan did not discover the file (row kept, hidden). */
+  missing?: boolean;
   faces: FaceBox[];
 }
 
