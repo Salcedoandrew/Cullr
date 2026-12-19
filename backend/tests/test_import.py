@@ -240,7 +240,7 @@ def test_ingest_rejects_a_missing_backup_folder(store, mixed_shoot, tmp_path):
 @pytest.fixture
 def client(tmp_path):
     app = create_app(tmp_path / "data")
-    with TestClient(app, headers={"X-Cullr-Token": app.state.auth_token}) as test_client:
+    with TestClient(app, base_url="http://127.0.0.1", headers={"X-Cullr-Token": app.state.auth_token}) as test_client:
         yield test_client
 
 

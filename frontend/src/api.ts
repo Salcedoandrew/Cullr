@@ -4,44 +4,59 @@ import type {
 } from "./types";
 
 /**
- * Per-launch capability token (brief #7). The desktop window / `culler
- * serve` prints a URL carrying ?token=…; we stash it for the session, strip
- * it from the address bar, and present it on every API call. Same-origin
- * loads also get the server's cookie, but the Vite dev proxy is a different
- * origin, so the header is what carries development.
+ * Per-launch capability token (brief #7), held only as the server's
+ * HttpOnly cookie — never in JS-readable storage and never in a URL this
+ * code builds (image URLs included: <img> sends the cookie itself).
+ *
+ * Bootstrap: the desktop window loads /?token=… and the server sets the
+ * cookie on that very response. The Vite dev UI is served by Vite, not the
+ * backend, so it exchanges the token from its URL for the cookie via
+ * POST /api/session (header, once, in memory only). Either way the token
+ * is stripped from the address bar immediately. Cookies ignore ports, and
+ * Vite proxies /api same-origin, so the cookie carries dev fetches too.
+ * X-Cullr-Request is the server's CSRF check for cookie-authenticated
+ * mutations: a custom header forces a CORS preflight foreign pages fail.
  */
-function launchToken(): string | null {
+let bootstrap: Promise<void> | null = null;
+
+function startBootstrap(): void {
   try {
+    // Purge the JS-readable copy older builds stashed here.
+    window.sessionStorage.removeItem("cullr_token");
     const params = new URLSearchParams(window.location.search);
     const fromUrl = params.get("token");
-    if (fromUrl) {
-      window.sessionStorage.setItem("cullr_token", fromUrl);
-      params.delete("token");
-      const query = params.toString();
-      window.history.replaceState(
-        null, "", window.location.pathname + (query ? `?${query}` : ""));
-      return fromUrl;
-    }
-    return window.sessionStorage.getItem("cullr_token");
+    if (!fromUrl) return;
+    params.delete("token");
+    const query = params.toString();
+    window.history.replaceState(
+      null, "", window.location.pathname + (query ? `?${query}` : ""));
+    bootstrap = fetch("/api/session", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Cullr-Token": fromUrl,
+        "X-Cullr-Request": "1",
+      },
+    }).then(
+      () => undefined,
+      () => undefined, // a failed exchange surfaces as 401s on real calls
+    );
   } catch {
-    return null;
+    /* no window/storage: requests simply go without a bootstrap */
   }
 }
 
-const TOKEN = typeof window === "undefined" ? null : launchToken();
-
-function withToken(path: string): string {
-  if (!TOKEN) return path;
-  return path + (path.includes("?") ? "&" : "?") +
-    `token=${encodeURIComponent(TOKEN)}`;
-}
+if (typeof window !== "undefined") startBootstrap();
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  if (bootstrap) await bootstrap;
   const response = await fetch(path, {
     ...init,
+    credentials: "same-origin",
     headers: {
       "Content-Type": "application/json",
-      ...(TOKEN ? { "X-Cullr-Token": TOKEN } : {}),
+      "X-Cullr-Request": "1",
       ...(init?.headers ?? {}),
     },
   });
@@ -166,16 +181,18 @@ export const api = {
     ),
 };
 
+// No token in these URLs: the HttpOnly cookie authenticates <img> loads,
+// so the credential never lands in history, logs, or referers.
 export const thumbUrl = (photo: Photo): string =>
-  withToken(`/api/photos/${photo.id}/image?size=thumb`);
+  `/api/photos/${photo.id}/image?size=thumb`;
 export const previewUrl = (photo: Photo): string =>
-  withToken(`/api/photos/${photo.id}/image?size=preview`);
+  `/api/photos/${photo.id}/image?size=preview`;
 export const faceUrl = (photoId: number, faceId: number): string =>
-  withToken(`/api/photos/${photoId}/face/${faceId}`);
+  `/api/photos/${photoId}/face/${faceId}`;
 
 /** Tile for one image in the folder picker (decoded and cached on demand). */
 export const folderPreviewUrl = (path: string, size = 256): string =>
-  withToken(`/api/folders/preview?size=${size}&path=${encodeURIComponent(path)}`);
+  `/api/folders/preview?size=${size}&path=${encodeURIComponent(path)}`;
 
 export function personLabel(people: Person[], personId: number | null): string | null {
   if (personId === null) return null;

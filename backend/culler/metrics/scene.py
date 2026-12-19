@@ -38,6 +38,9 @@ MODEL_URL = (
 # the CLI and the app verify it, so a changed upstream export cannot silently
 # alter grouping.
 MODEL_SHA256 = "16845e153bbaf3fd1ef8a2154c454940f901f6fe8a80dd4c6c319eaecdb4d2ee"
+# The pinned graph is ~42 MB; refuse a runaway download before the hash
+# check gets a chance to reject it.
+MAX_MODEL_BYTES = 256 << 20
 EMBEDDING_DIM = 384
 IMAGE_SIZE = 224
 
@@ -133,8 +136,11 @@ def download_model(
             total = int(response.headers.get("Content-Length") or 0)
             done = 0
             while chunk := response.read(1 << 20):
-                handle.write(chunk)
                 done += len(chunk)
+                if done > MAX_MODEL_BYTES:
+                    raise ValueError("scene model download is implausibly "
+                                     "large; refusing it")
+                handle.write(chunk)
                 if progress is not None:
                     progress(done, total)
         digest = _digest(tmp)

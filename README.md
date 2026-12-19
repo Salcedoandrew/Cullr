@@ -238,8 +238,9 @@ port that closes with the window.
 * **Speed** — roughly 4–8 photos/second on an M-series laptop, CPU only (8
   threads), so a 1,000-frame shoot analyses in a few minutes.
 * **Privacy** — no uploads, no account and no telemetry. The local service
-  only answers this launch of the app: every request needs a per-launch token,
-  and foreign hosts and origins are refused. Model weights are
+  only answers this launch of the app: every request needs a per-launch token
+  (held by the UI only as an HttpOnly cookie — never in page storage or in
+  image URLs), and foreign hosts and origins are refused. Model weights are
   downloaded only when you run `fetch-model` / `fetch-scene-model` or switch on
   the scene-model toggle yourself, and after that the app makes no network calls.
 * **Headless** — the same engine from a terminal: `culler scan
@@ -297,8 +298,11 @@ cd frontend && npm install && npm run build && cd ..
 ```
 
 Open the URL `serve` prints (it carries a per-launch token — the local API
-requires it, so other processes and websites cannot drive it) and drop a
-shoot folder onto the import screen — or paste a path and press **Import**.
+requires it, so other processes and websites cannot drive it; the page
+exchanges it for an HttpOnly cookie and strips it from the address bar, so
+treat the printed URL itself like a password and don't paste it into logs or
+issues) and drop a shoot folder onto the import screen — or paste a path and
+press **Import**.
 
 Without the `[faces]` extra everything still works except closed-eye detection:
 the UI says so and the rest of the pipeline (blur, exposure, duplicates, groups)
@@ -309,7 +313,11 @@ is unchanged.
 ```bash
 .venv/bin/python -m culler.cli serve --port 8000     # terminal 1 (prints a token URL)
 cd frontend && npm run dev                           # terminal 2 → :5173 (proxied)
-# open http://127.0.0.1:5173/?token=<token from terminal 1> once
+# open http://127.0.0.1:5173/?token=<token from terminal 1> once — the page
+# exchanges it for an HttpOnly cookie (cookies ignore ports, and Vite proxies
+# /api same-origin), so reloads work for the browser session; after a browser
+# restart, open the token URL once again. The token is never kept in
+# sessionStorage or put in image URLs.
 ```
 
 ### The Mac app from source

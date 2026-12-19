@@ -98,6 +98,21 @@ def _configure_logging(data_dir: Path) -> Path:
     return log_path
 
 
+def _ready_line(base_url: str, auth_token: str, environ=None) -> str:
+    """The ``--server-only`` ready line.
+
+    The launch token is a credential: printing it by default put it in
+    whatever log the caller captured stdout into, where it outlived the
+    process. Only the packaging smoke tests need it (they authenticate to
+    the service they just launched), so it is printed only when they opt in
+    explicitly with ``CULLR_SMOKE_TOKEN=1`` — and their logs are throwaway.
+    """
+    environ = os.environ if environ is None else environ
+    if environ.get("CULLR_SMOKE_TOKEN") == "1":
+        return f"ready {base_url}/?token={auth_token}"
+    return f"ready {base_url}/"
+
+
 def _start_service(data_dir: Path, port: int, on_quit=None, auth_token: str = ""):
     """Build the app and run uvicorn on a worker thread."""
     import uvicorn
@@ -277,9 +292,9 @@ def main(argv: list[str] | None = None) -> int:
         if not _wait_until_ready(base_url, auth_token=auth_token):
             print(f"{APP_NAME}: the local service did not start; see {log_path}", file=sys.stderr)
             return 1
-        # The token rides the ready line so the packaging smoke tests (its
-        # only readers) can authenticate; it dies with this process.
-        print(f"ready {base_url}/?token={auth_token}", flush=True)
+        # Token-free unless the packaging smoke tests opted in (see
+        # _ready_line): stdout is routinely captured into persistent logs.
+        print(_ready_line(base_url, auth_token), flush=True)
         try:
             while service.is_alive():
                 time.sleep(1.0)

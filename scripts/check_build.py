@@ -293,6 +293,9 @@ def main(argv: list[str] | None = None) -> int:
     mount: Path | None = None
     workdir: Path | None = None
     process: subprocess.Popen | None = None
+    # Inside the throwaway workdir (0700, deleted after): the ready line in
+    # this log carries the launch token, so it must not sit at a predictable
+    # path in the shared temp directory after the run.
     log = Path(tempfile.gettempdir()) / "cullr-check-build.log"
     try:
         if args.dmg is not None:
@@ -309,6 +312,7 @@ def main(argv: list[str] | None = None) -> int:
             raise CheckError(f"no executable at {binary}")
 
         workdir = Path(tempfile.mkdtemp(prefix="cullr-check-"))
+        log = workdir / "check-build.log"
         data_dir = workdir / "data"
         port = free_port()
         base = f"http://127.0.0.1:{port}"
@@ -318,7 +322,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"folder: {args.folder}")
         print(f"data:   {data_dir}")
 
-        environment = {**os.environ, "CULLR_DATA_DIR": str(data_dir)}
+        # CULLR_SMOKE_TOKEN=1 opts this smoke test into the token-bearing
+        # ready line; without it the app prints no credential (see desktop).
+        environment = {**os.environ, "CULLR_DATA_DIR": str(data_dir),
+                       "CULLR_SMOKE_TOKEN": "1"}
         with log.open("w") as handle:
             process = subprocess.Popen([str(binary), "--server-only", "--port", str(port)],
                                        stdout=handle, stderr=subprocess.STDOUT, env=environment)

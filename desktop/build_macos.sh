@@ -54,9 +54,11 @@ LOG="$(mktemp)"
 # at a throwaway data directory so a release build never leaves a test library
 # in the developer's real catalog, and so the run is repeatable.
 SMOKE_DATA="$(mktemp -d)"
-CULLR_DATA_DIR="$SMOKE_DATA" "$APP/Contents/MacOS/$APP_NAME" --server-only >"$LOG" 2>&1 &
+# CULLR_SMOKE_TOKEN=1: this smoke test is the one reader allowed the launch
+# token on the ready line; the log holding it is deleted in cleanup.
+CULLR_SMOKE_TOKEN=1 CULLR_DATA_DIR="$SMOKE_DATA" "$APP/Contents/MacOS/$APP_NAME" --server-only >"$LOG" 2>&1 &
 SERVICE_PID=$!
-cleanup() { kill "$SERVICE_PID" 2>/dev/null || true; rm -rf "$SMOKE_DATA"; }
+cleanup() { kill "$SERVICE_PID" 2>/dev/null || true; rm -rf "$SMOKE_DATA"; rm -f "$LOG"; }
 trap cleanup EXIT
 BASE=""
 for _ in $(seq 1 120); do

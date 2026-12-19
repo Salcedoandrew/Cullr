@@ -65,11 +65,18 @@ STANDARD_APP_DIR = Path("/Applications")
 MANIFEST_URL = (
     f"https://github.com/Salcedoandrew/cullr/releases/latest/download/update.json"
 )
-# GitHub serves release assets from github.com and redirects to
-# objects.githubusercontent.com. Both are HTTPS-only, and nothing else is
-# allowed to appear in a manifest.
-RELEASE_HOSTS = frozenset({"github.com", "objects.githubusercontent.com"})
+# GitHub serves release assets from github.com and redirects to its asset
+# hosts (objects.githubusercontent.com, now release-assets.githubusercontent
+# .com). All are HTTPS-only, and nothing else is allowed to appear in a
+# manifest or a redirect.
+RELEASE_HOSTS = frozenset({
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+})
 MANIFEST_LIMIT = 256 * 1024
+# A Cullr .dmg is a few hundred MB; anything past this is not an update.
+MAX_UPDATE_BYTES = 2 << 30
 VERSION_RE = re.compile(r"^(\d{1,4})\.(\d{1,4})\.(\d{1,4})$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.dmg$")
@@ -122,6 +129,25 @@ def _require_https(url: str) -> urllib.parse.SplitResult:
     return parts
 
 
+class _ReleaseRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Redirects get the same HTTPS + release-host check as the first URL.
+
+    urllib otherwise follows a redirect anywhere, including down to plain
+    HTTP, which would quietly undo _require_https. GitHub's own redirect
+    (github.com -> objects.githubusercontent.com) still passes."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _require_https(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open(url: str, timeout: float):
+    opener = urllib.request.build_opener(_ReleaseRedirectHandler())
+    request = urllib.request.Request(
+        url, headers={"User-Agent": f"{APP_NAME}/{__version__}"})
+    return opener.open(request, timeout=timeout)
+
+
 def validate_manifest(raw: Any) -> dict[str, Any]:
     """Check an untrusted manifest and return the fields the app will use.
 
@@ -143,14 +169,25 @@ def validate_manifest(raw: Any) -> dict[str, Any]:
         raise UpdateError(f"the manifest names an unusable file: {filename!r}")
     if filename != Path(parts.path).name:
         raise UpdateError("the manifest's filename and URL disagree")
+    # Pin the download to this repo's release for exactly the claimed
+    # version. Without this, a manifest could claim a new version while
+    # pointing at an old release's .dmg (a silent downgrade) or at another
+    # repo's asset entirely; the hash would still match its own manifest.
+    expected_url = ("https://github.com/Salcedoandrew/cullr/releases/"
+                    f"download/v{version}/{filename}")
+    if url != expected_url:
+        raise UpdateError("the manifest's URL is not this repo's release "
+                          "for the claimed version")
     sha256 = str(raw.get("sha256", "")).strip().lower()
     if not SHA256_RE.match(sha256):
         raise UpdateError("the manifest's sha256 is not a SHA-256 digest")
     notes_url = str(raw.get("notes_url") or "").strip()
-    if notes_url:
-        _require_https(notes_url)
-    else:
-        notes_url = f"https://github.com/Salcedoandrew/cullr/releases/tag/v{version}"
+    expected_notes = (f"https://github.com/Salcedoandrew/cullr/releases/"
+                      f"tag/v{version}")
+    if notes_url and notes_url != expected_notes:
+        raise UpdateError("the manifest's notes link is not this repo's "
+                          "release page")
+    notes_url = expected_notes
     size = raw.get("size")
     try:
         size = int(size) if size is not None else 0
@@ -189,9 +226,8 @@ def _transport_message(exc: Exception, url: str) -> str:
 def fetch_manifest(url: str = MANIFEST_URL, timeout: float = 15.0) -> dict[str, Any]:
     """Read and validate the update manifest. HTTPS on a release host only."""
     _require_https(url)
-    request = urllib.request.Request(url, headers={"User-Agent": f"{APP_NAME}/{__version__}"})
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _open(url, timeout) as response:
             body = response.read(MANIFEST_LIMIT + 1)
     except (urllib.error.HTTPError, urllib.error.URLError, OSError) as exc:
         raise UpdateError(_transport_message(exc, url)) from exc
@@ -232,10 +268,8 @@ def download_update(
     tmp = target.with_name(target.name + ".part")
     tmp.unlink(missing_ok=True)
     try:
-        request = urllib.request.Request(
-            url, headers={"User-Agent": f"{APP_NAME}/{__version__}"})
         try:
-            response = urllib.request.urlopen(request, timeout=60)
+            response = _open(url, timeout=60)
         except (urllib.error.HTTPError, urllib.error.URLError, OSError) as exc:
             raise UpdateError(_transport_message(exc, url)) from exc
         with response, tmp.open("wb") as handle:
@@ -246,8 +280,11 @@ def download_update(
             while chunk := response.read(CHUNK):
                 if cancel is not None and cancel.is_set():
                     raise UpdateCancelled("the download was cancelled")
-                handle.write(chunk)
                 done += len(chunk)
+                if done > MAX_UPDATE_BYTES:
+                    raise UpdateError("the download is implausibly large; "
+                                      "refusing to fill the disk with it")
+                handle.write(chunk)
                 if progress is not None:
                     progress(done, total)
         if cancel is not None and cancel.is_set():

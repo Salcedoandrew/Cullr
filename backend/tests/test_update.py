@@ -36,13 +36,20 @@ GOOD_SHA = "a" * 64
 
 
 def manifest(**overrides) -> dict:
+    # URL/filename/notes derive from the version: the validator pins the
+    # download to this repo's release for exactly the claimed version, so a
+    # version override must move the rest of the manifest with it.
+    version = overrides.get("version", "0.9.0")
+    filename = f"Cullr-{version}-arm64.dmg"
     payload = {
-        "version": "0.9.0",
-        "url": GOOD_URL,
-        "filename": "Cullr-0.9.0-arm64.dmg",
+        "version": version,
+        "url": ("https://github.com/Salcedoandrew/cullr/releases/download/"
+                f"v{version}/{filename}"),
+        "filename": filename,
         "sha256": GOOD_SHA,
         "size": 3_000_000,
-        "notes_url": "https://github.com/Salcedoandrew/cullr/releases/tag/v0.9.0",
+        "notes_url": ("https://github.com/Salcedoandrew/cullr/releases/tag/"
+                      f"v{version}"),
     }
     payload.update(overrides)
     return payload
@@ -155,7 +162,7 @@ def test_fetch_manifest_explains_a_failed_request(monkeypatch):
          "could not reach github.com"),
     ]
     for exc, expected in cases:
-        monkeypatch.setattr(update.urllib.request, "urlopen", boom(exc))
+        monkeypatch.setattr(update, "_open", boom(exc))
         with pytest.raises(update.UpdateError) as caught:
             update.fetch_manifest()
         assert expected in str(caught.value)
@@ -387,7 +394,7 @@ def test_check_reports_a_newer_version(tmp_path):
     state = manager.check()
     assert state["phase"] == "available"
     assert state["latest"] == next_release()
-    assert state["filename"] == "Cullr-0.9.0-arm64.dmg"
+    assert state["filename"] == f"Cullr-{next_release()}-arm64.dmg"
 
 
 def test_check_reports_why_it_could_not_check(tmp_path):
@@ -519,7 +526,7 @@ def test_update_endpoints_drive_the_state_machine(tmp_path, photo_dir):
         return path
 
     updates._downloader = downloader
-    with TestClient(app, headers={"X-Cullr-Token": app.state.auth_token}) as client:
+    with TestClient(app, base_url="http://127.0.0.1", headers={"X-Cullr-Token": app.state.auth_token}) as client:
         assert client.get("/api/update").json()["phase"] == "idle"
         assert client.get("/api/capabilities").json()["version"] == update.__version__
 
@@ -562,7 +569,7 @@ def test_install_over_the_api_asks_the_desktop_app_to_quit(tmp_path):
     monkey = pytest.MonkeyPatch()
     monkey.setattr(update.subprocess, "Popen", lambda args, **kwargs: launched.append(args))
     try:
-        with TestClient(app, headers={"X-Cullr-Token": app.state.auth_token}) as client:
+        with TestClient(app, base_url="http://127.0.0.1", headers={"X-Cullr-Token": app.state.auth_token}) as client:
             client.post("/api/update/check")
             client.post("/api/update/download")
             for _ in range(100):

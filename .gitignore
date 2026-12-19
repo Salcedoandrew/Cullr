@@ -38,3 +38,7 @@ build/
 
 # TypeScript build info
 *.tsbuildinfo
+
+# Local secrets: never commit env files (token audit 2026-12)
+.env*
+!.env.example
